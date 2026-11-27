@@ -60,14 +60,14 @@ TARGETS = {
 _REMOTE_PREFIX = ("/usr/bin/python3", "-B", "-m", "checks.system.file_check", "--policy")
 _REMOTE_SUFFIX = ("--result-version", "1.2")
 
-# B read-only collector (B 종욱, PR #44 head bc22f7b), operation ``b_read_v1``.
+# B read-only collector + entry (B 종욱, frozen commit 20805d2), operation ``b_read_v1``.
 # PROVISIONAL (2026-11-27): the B entry function (collector_entry.py) and the
 # D intake contract for B results are not confirmed yet, so this version has
 # no real-run entry point; it is exercised by isolated MOCK tests only.
 # Remote contract agreed with B (11/23~11/25): fixed cwd ``/``, fixed absolute
 # argv, no arguments (sudoers forbids arguments with ``""``).
 B_READ_OPERATION = "b_read_v1"
-B_SOURCE_SHA = "bc22f7b7d19774d8e9bffdc04199397c0e01d301"
+B_SOURCE_SHA = "20805d2c5fbdfcd46cbd19d1ac1d3efc03fbeb0f"
 B_PREFLIGHT_FLAGS = (
     "b_install_verified",
     "sudoers_verified",
