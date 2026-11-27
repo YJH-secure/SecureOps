@@ -413,12 +413,27 @@ def _reader(stream, buf, limit, name, stop, stop_reasons, closing):
 
 def _kill(proc, posix):
     try:
-        if posix:
+        if posix and _leads_own_group(proc.pid):
             os.killpg(proc.pid, signal.SIGKILL)
         else:
             proc.kill()
     except (ProcessLookupError, OSError):
         pass
+
+
+def _leads_own_group(pid):
+    """True only for a real child that leads its own process group.
+
+    ``os.killpg(0, ...)`` would signal the caller's own group, so a fake or
+    unknown pid (not an int > 1), a child that is not a group leader, or our
+    own group never reach killpg; those fall back to ``proc.kill()``.
+    """
+    if type(pid) is not int or pid <= 1:
+        return False
+    try:
+        return os.getpgid(pid) == pid and pid != os.getpgrp()
+    except (ProcessLookupError, OSError):
+        return False
 
 
 def _classify_exit(returncode, stderr):
