@@ -60,6 +60,25 @@ TARGETS = {
 _REMOTE_PREFIX = ("/usr/bin/python3", "-B", "-m", "checks.system.file_check", "--policy")
 _REMOTE_SUFFIX = ("--result-version", "1.2")
 
+# B read-only collector (B 종욱, PR #44 head bc22f7b), operation ``b_read_v1``.
+# PROVISIONAL (2026-11-27): the B entry function (collector_entry.py) and the
+# D intake contract for B results are not confirmed yet, so this version has
+# no real-run entry point; it is exercised by isolated MOCK tests only.
+# Remote contract agreed with B (11/23~11/25): fixed cwd ``/``, fixed absolute
+# argv, no arguments (sudoers forbids arguments with ``""``).
+B_READ_OPERATION = "b_read_v1"
+B_SOURCE_SHA = "bc22f7b7d19774d8e9bffdc04199397c0e01d301"
+B_PREFLIGHT_FLAGS = (
+    "b_install_verified",
+    "sudoers_verified",
+    "vm_state_verified",
+    "cold_backup_verified",
+)
+B_READ_TARGETS = {
+    "ubuntu-a": {"ssh_alias": "ubuntu-a", "workdir": "/"},
+}
+B_READ_REMOTE_ARGV = ("/usr/bin/sudo", "-n", "/usr/local/sbin/secureops-b-read")
+
 _SAFE_TOKEN = re.compile(r"^[A-Za-z0-9_./-]+$")
 _SSH_ALIAS = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 _POLL_SECONDS = 0.05
@@ -137,7 +156,51 @@ def run_file01(*, execution_id, target_id, ssh_alias, remote_argv, preflight,
     if not isinstance(remote_argv, (list, tuple)) or list(remote_argv) != expected_argv:
         raise ValueError("remote_argv_not_allowed")
     validate_preflight(preflight)
-    remote_command = build_remote_command(profile["workdir"], expected_argv)
+    return _run_checked(
+        execution_id=execution_id, target_id=target_id, operation=OPERATION,
+        ssh_alias=ssh_alias, workdir=profile["workdir"], remote_argv=expected_argv,
+        preflight=preflight, popen=popen, clock=clock, sleep=sleep, record_dir=record_dir)
+
+
+def validate_b_preflight(preflight):
+    """B gate: exact B source SHA and four explicit ``True`` flags."""
+    if type(preflight) is not dict:
+        raise ValueError("preflight_object_required")
+    if preflight.get("b_source_sha") != B_SOURCE_SHA:
+        raise ValueError("preflight_b_source_sha_mismatch")
+    for key in B_PREFLIGHT_FLAGS:
+        if preflight.get(key) is not True:
+            raise ValueError("preflight_flag_not_true:" + key)
+
+
+def run_b_read(*, execution_id, target_id, ssh_alias, remote_argv, preflight,
+               popen=subprocess.Popen, clock=time.monotonic, sleep=time.sleep,
+               record_dir=None):
+    """Run the B read-only collector once over SSH (``b_read_v1``).
+
+    Same transport, limits, failure mapping and D ``execution`` shape as
+    FILE-01. A never parses or judges the collector stdout.
+    """
+    _check_execution_id(execution_id)
+    if not isinstance(target_id, str) or target_id not in B_READ_TARGETS:
+        raise ValueError("target_not_allowed")
+    profile = B_READ_TARGETS[target_id]
+    if ssh_alias != profile["ssh_alias"]:
+        raise ValueError("ssh_alias_not_allowed")
+    expected_argv = list(B_READ_REMOTE_ARGV)
+    if not isinstance(remote_argv, (list, tuple)) or list(remote_argv) != expected_argv:
+        raise ValueError("remote_argv_not_allowed")
+    validate_b_preflight(preflight)
+    return _run_checked(
+        execution_id=execution_id, target_id=target_id, operation=B_READ_OPERATION,
+        ssh_alias=ssh_alias, workdir=profile["workdir"], remote_argv=expected_argv,
+        preflight=preflight, popen=popen, clock=clock, sleep=sleep, record_dir=record_dir)
+
+
+def _run_checked(*, execution_id, target_id, operation, ssh_alias, workdir, remote_argv,
+                 preflight, popen, clock, sleep, record_dir):
+    """Shared body after all input gates passed. Never retries."""
+    remote_command = build_remote_command(workdir, remote_argv)
     ssh_argv = build_ssh_argv(ssh_alias, remote_command)
 
     run_dir = None
@@ -164,7 +227,7 @@ def run_file01(*, execution_id, target_id, ssh_alias, remote_argv, preflight,
     execution = {
         "execution_id": execution_id,
         "target_id": target_id,
-        "operation": OPERATION,
+        "operation": operation,
         "stdout": stdout,
         "stderr": stderr,
         "metadata": {
@@ -186,7 +249,7 @@ def run_file01(*, execution_id, target_id, ssh_alias, remote_argv, preflight,
         a_meta = {
             "execution_id": execution_id,
             "target_id": target_id,
-            "operation": OPERATION,
+            "operation": operation,
             "a_reason": reason,
             "returncode_raw": outcome["returncode"],
             "killed": outcome["killed"],
@@ -195,8 +258,8 @@ def run_file01(*, execution_id, target_id, ssh_alias, remote_argv, preflight,
             "finished_at_utc": finished_wall,
             "elapsed_seconds": round(outcome["elapsed"], 3),
             "ssh_argv": ssh_argv,
-            "remote_workdir": profile["workdir"],
-            "remote_argv": expected_argv,
+            "remote_workdir": workdir,
+            "remote_argv": list(remote_argv),
             "stdout_bytes": len(stdout),
             "stderr_bytes": len(stderr),
             "stdout_sha256": hashlib.sha256(stdout).hexdigest(),
