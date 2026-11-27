@@ -196,6 +196,61 @@ class GateTests(Base):
             self.run_b(Recorder(stdout=MOCK_B_STDOUT), execution_id=eid)
 
 
+class TrustedContextTests(unittest.TestCase):
+    def test_ubuntu_a_fixed_values(self):
+        self.assertEqual(t.b_read_trusted_context("ubuntu-a"),
+                         {"host": "10.40.0.10", "addr": "10.40.0.10", "os_id": "ubuntu", "os_version": "24.04"})
+
+    def test_returns_copy_and_rejects_unknown(self):
+        ctx = t.b_read_trusted_context("ubuntu-a")
+        ctx["host"] = "x"
+        self.assertEqual(t.b_read_trusted_context("ubuntu-a")["host"], "10.40.0.10")
+        for target in ("rocky-b", None, []):
+            with self.subTest(target=target), self.assertRaises(ValueError):
+                t.b_read_trusted_context(target)
+
+    def test_context_not_in_execution_or_ssh(self):
+        rec = Recorder(stdout=MOCK_B_STDOUT)
+        ex = t.run_b_read(execution_id=str(uuid.uuid4()), target_id="ubuntu-a", ssh_alias="ubuntu-a",
+                          remote_argv=list(B_ARGV), preflight=dict(B_PREFLIGHT), popen=rec)
+        self.assertNotIn("trusted_context", ex)
+        self.assertNotIn("10.40.0.10", " ".join(rec.calls[0][0]))
+
+
+class StopReasonTests(Base):
+    def test_ok_execution_passes(self):
+        _, ex = self.run_b(Recorder(stdout=MOCK_B_STDOUT))
+        self.assertIsNone(t.b_read_stop_reason(ex))
+
+    def test_real_failures_map_to_stop(self):
+        clock = cli._FakeClock()
+        cases = [
+            (dict(stdout=MOCK_B_STDOUT, stderr=b"sudo: unable to resolve host\n"), {}, "stderr_not_empty"),
+            (dict(stderr=b"sudo: a password is required\n", returncode=1), {}, "execution_failed"),
+            (dict(stdout=b'{"error": "config invalid"}\n', returncode=4), {}, "execution_failed"),
+            (dict(hang=True), dict(clock=clock.now, sleep=clock.sleep), "timeout"),
+            (dict(stdout=b"x" * (t.LIMITS["stdout_max_bytes"] + 1)), {}, "truncated"),
+        ]
+        for spec, kw, reason in cases:
+            with self.subTest(reason=reason):
+                _, ex = self.run_b(Recorder(**spec), **kw)
+                self.assertEqual(t.b_read_stop_reason(ex), reason)
+
+    def test_tampered_or_foreign_execution(self):
+        _, ok = self.run_b(Recorder(stdout=MOCK_B_STDOUT))
+        bad = [
+            (None, "execution_not_dict"),
+            (dict(ok, operation="file01_v12"), "operation_mismatch"),
+            (dict(ok, metadata=None), "metadata_missing"),
+            (dict(ok, metadata=dict(ok["metadata"], exit_code=None)), "exit_code_nonzero"),
+            (dict(ok, metadata=dict(ok["metadata"], exit_code=True)), "exit_code_nonzero"),
+            (dict(ok, stdout="text"), "streams_not_bytes"),
+        ]
+        for ex, reason in bad:
+            with self.subTest(reason=reason):
+                self.assertEqual(t.b_read_stop_reason(ex), reason)
+
+
 class File01UnchangedTests(unittest.TestCase):
     def test_file01_still_refuses_b_argv(self):
         pre = {"d_source_sha": t.D_SOURCE_SHA, "c_source_sha": t.C_SOURCE_SHA,

@@ -74,8 +74,21 @@ B_PREFLIGHT_FLAGS = (
     "vm_state_verified",
     "cold_backup_verified",
 )
+# ``trusted_context`` is fixed here (never from the caller) and is handed by D
+# unchanged to the B entry function ``judge_collector_output(raw_stdout,
+# trusted_context)`` (B 종욱 11/27). host/addr are the central source address
+# as seen by the target (UseDNS no).
 B_READ_TARGETS = {
-    "ubuntu-a": {"ssh_alias": "ubuntu-a", "workdir": "/"},
+    "ubuntu-a": {
+        "ssh_alias": "ubuntu-a",
+        "workdir": "/",
+        "trusted_context": {
+            "host": "10.40.0.10",
+            "addr": "10.40.0.10",
+            "os_id": "ubuntu",
+            "os_version": "24.04",
+        },
+    },
 }
 B_READ_REMOTE_ARGV = ("/usr/bin/sudo", "-n", "/usr/local/sbin/secureops-b-read")
 
@@ -195,6 +208,40 @@ def run_b_read(*, execution_id, target_id, ssh_alias, remote_argv, preflight,
         execution_id=execution_id, target_id=target_id, operation=B_READ_OPERATION,
         ssh_alias=ssh_alias, workdir=profile["workdir"], remote_argv=expected_argv,
         preflight=preflight, popen=popen, clock=clock, sleep=sleep, record_dir=record_dir)
+
+
+def b_read_trusted_context(target_id):
+    """Return a copy of the fixed ``trusted_context`` for ``target_id``."""
+    if not isinstance(target_id, str) or target_id not in B_READ_TARGETS:
+        raise ValueError("target_not_allowed")
+    return dict(B_READ_TARGETS[target_id]["trusted_context"])
+
+
+def b_read_stop_reason(execution):
+    """Pre-entry gate agreed with B (11/27): ``None`` means the raw stdout may be
+    passed to the B entry function; any string means STOP (record as an
+    execution failure) and the entry function must not be called."""
+    if type(execution) is not dict:
+        return "execution_not_dict"
+    if execution.get("operation") != B_READ_OPERATION:
+        return "operation_mismatch"
+    meta = execution.get("metadata")
+    if type(meta) is not dict:
+        return "metadata_missing"
+    if meta.get("timeout") is not False:
+        return "timeout"
+    if meta.get("truncated") is not False:
+        return "truncated"
+    if meta.get("execution_succeeded") is not True:
+        return "execution_failed"
+    if type(meta.get("exit_code")) is not int or meta.get("exit_code") != 0:
+        return "exit_code_nonzero"
+    stdout, stderr = execution.get("stdout"), execution.get("stderr")
+    if type(stdout) is not bytes or type(stderr) is not bytes:
+        return "streams_not_bytes"
+    if stderr:
+        return "stderr_not_empty"
+    return None
 
 
 def _run_checked(*, execution_id, target_id, operation, ssh_alias, workdir, remote_argv,
