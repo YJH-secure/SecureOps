@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 import hashlib
 import json
 import unittest
+from unittest.mock import Mock
 from uuid import uuid4
 
 from core.main import DiagnosisAggregator
@@ -15,10 +16,10 @@ from core.storage import ReportStore
 from remediation import Approval, ExecutionHistoryStore, build_plan
 from remediation.live_file01 import FileSnapshot, LiveFILE01Backend, LinuxPilotFile
 from remediation.live_integration import (CollectorReport, FileReservationStore, ReportStoreRecheck,
-                                          dashboard_record)
+                                          dashboard_record, run_ssh01_pilot)
 from remediation.live_ssh01 import (APPROVED_SOURCE, DESTINATION, EXPECTED_CONTENT,
                                    ExecutionUncertain, SSHOperation, SSHOperationRequest)
-from remediation.ssh01_transport import RestrictedSSH01Transport
+from remediation.ssh01_transport import RestrictedSSH01Transport, SSH01TargetAdapter
 import test_live_ssh01
 
 
@@ -234,6 +235,63 @@ class LiveIntegrationTests(unittest.TestCase):
         self.assertEqual(result["action_status"], "uncertain")
         self.assertEqual([request.operation for request in fixture.executor.calls],
                          [SSHOperation.INSTALL_APPROVED_DROPIN])
+
+    def test_ssh_pilot_rejects_incomplete_recheck_dependencies_before_side_effects(self):
+        transport = Mock(spec=RestrictedSSH01Transport)
+        target = SSH01TargetAdapter(transport, verify_effective=Mock(), verify_control_access=Mock())
+        for dependency, method, error in (
+            ("collect", None, "collector callback"),
+            ("store", "load", "ReportStore load/save"),
+            ("store", "save", "ReportStore load/save"),
+            ("reservations", "read", "phase reservation"),
+            ("reservations", "claim_phase", "phase reservation"),
+        ):
+            with self.subTest(dependency=dependency, method=method):
+                store = Mock(spec=ReportStore)
+                reservations = Mock(spec=FileReservationStore)
+                collect = Mock()
+                approval_verifier = Mock()
+                args = dict(store=store, target_adapter=target, collect=collect, reservations=reservations,
+                            history=self.history, approval=Mock(), binding=Mock(),
+                            verify_approval=approval_verifier, verify_binding=Mock(), verify_preflight=Mock())
+                if method is None:
+                    args[dependency] = None
+                else:
+                    setattr(args[dependency], method, None)
+                with self.assertRaisesRegex(TypeError, error):
+                    run_ssh01_pilot(**args)
+                self.assertEqual(store.mock_calls, [])
+                self.assertEqual(reservations.mock_calls, [])
+                approval_verifier.assert_not_called()
+                collect.assert_not_called()
+                self.assertEqual(transport.mock_calls, [])
+
+    def test_ssh_recheck_rejects_drift_in_reserved_approval_os_or_snapshot(self):
+        fixture = test_live_ssh01.LiveSSH01Tests()
+        fixture.setUp()
+        self.addCleanup(fixture.tearDown)
+        binding = fixture.binding
+        reservation = dict(target_id=binding.target_id, os=binding.os, check_id=binding.check_id,
+                           plan_id=binding.plan_id, before_scan_id=binding.before_scan_id,
+                           approval_id=binding.approval_id, snapshot_digest=binding.snapshot_digest)
+        for field, drift in (("os", "other-os"), ("approval_id", "other-approval"),
+                             ("snapshot_digest", "0" * 64)):
+            with self.subTest(field=field):
+                execution_id = str(uuid4())
+                reservations = FileReservationStore(self.root / field)
+                reservations.reserve(dict(reservation, execution_id=execution_id, **{field: drift}))
+                store = Mock(spec=ReportStore)
+                diagnose = Mock()
+                adapter = ReportStoreRecheck(store, diagnose, reservations=reservations)
+                attempt = {}
+                with self.assertRaisesRegex(ValueError, "SSH-01 phase execution binding mismatch"):
+                    adapter.recheck(fixture.before, "after", execution_id, binding, attempt)
+                self.assertEqual(attempt["failure_stage"], "phase_reservation")
+                self.assertNotIn("reserved_scan_id", attempt)
+                self.assertFalse((reservations.root / (execution_id + ".after.json")).exists())
+                diagnose.assert_not_called()
+                store.save.assert_not_called()
+                store.load.assert_not_called()
 
     def test_ssh_uses_d_before_and_publishes_verified_recheck(self):
         fixture = test_live_ssh01.LiveSSH01Tests()

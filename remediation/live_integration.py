@@ -10,7 +10,7 @@ from uuid import UUID, uuid5
 
 from .contract import timestamp, validate_report
 from .engine import digest
-from .live_ssh01 import RecheckObservation
+from .live_ssh01 import ApprovalBinding, RecheckObservation
 
 
 class FileReservationStore:
@@ -175,6 +175,14 @@ class ReportStoreRecheck:
                     before["target_id"], binding.check_id, binding.plan_id, before["scan_id"]
                 ):
                     raise ValueError("phase approval context mismatch")
+                if type(binding) is ApprovalBinding and (
+                    record.get("os"), record.get("approval_id"), record.get("snapshot_digest"),
+                    before["target_id"], before["os"], before["scan_id"],
+                ) != (
+                    binding.os, binding.approval_id, binding.snapshot_digest,
+                    binding.target_id, binding.os, binding.before_scan_id,
+                ):
+                    raise ValueError("SSH-01 phase execution binding mismatch")
                 self.reservations.claim_phase(execution_id, phase, scan_id)
                 attempt["reserved_scan_id"] = scan_id
             stage = "diagnose"
@@ -224,6 +232,12 @@ def run_ssh01_pilot(*, store, target_adapter, collect, reservations, history,
 
     if type(target_adapter) is not SSH01TargetAdapter:
         raise TypeError("bound SSH-01 target adapter required")
+    if not callable(collect):
+        raise TypeError("SSH-01 read-only collector callback required")
+    if any(not callable(getattr(store, method, None)) for method in ("load", "save")):
+        raise TypeError("SSH-01 ReportStore load/save interface incomplete")
+    if any(not callable(getattr(reservations, method, None)) for method in ("read", "claim_phase")):
+        raise TypeError("SSH-01 phase reservation interface incomplete")
     if (approval.target_id, approval.scan_id, approval.plan_id) != (
             target_adapter.transport.target_id, binding.before_scan_id, binding.plan_id):
         raise PermissionError("approved SSH-01 target or D scan mismatch")
