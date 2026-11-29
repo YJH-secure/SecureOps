@@ -2,7 +2,7 @@
 
 **작성:** 김민우 (A · 서버·네트워크 인프라) · 2026-11-19  
 **기준:** `NETWORK-PLAN.md` v0.3(2026-11-12 6대 구성 채택, 11-13 WEB→DB 설계 예외 승인)을 실제 구축용으로 구체화했다.  
-**상태:** **1단계 완료(11/19), 2단계 완료(11/20, 결과 수용), 3-A 완료(11/23, OPNsense, 10장), 3-B 완료(11/23, 복제본 MAC·UUID 분리·IP 변경, 12장).** 3-C-1 완료(11/24, 관리·DMZ 연결·시험, 13장). **Ubuntu FILE-01 첫 실제 중앙 E2E 완료(11/25, 14장).** 3-C-2(내부·외부)는 미구축. 내부 서비스용 신규 VM `rocky-int`는 기본 설정까지 완료(11장).
+**상태:** **1단계 완료(11/19), 2단계 완료(11/20, 결과 수용), 3-A 완료(11/23, OPNsense, 10장), 3-B 완료(11/23, 복제본 MAC·UUID 분리·IP 변경, 12장).** 3-C-1 완료(11/24, 관리·DMZ 연결·시험, 13장). **Ubuntu FILE-01 첫 실제 중앙 E2E 완료(11/25, 14장).** **Rocky FILE-01 실제 중앙 E2E 완료(11/26, 15장).** **3-C-2 내부·외부망 완료(11/27, 16장).** **rocky-int DB·FTP, rocky-b DNS 1단계 완료(11/29, 루프백 범위, 17장).** WEB→DB·WAF·IDS는 미구축.
 
 ## 승인 현황 (2026-11-19 팀장 회신)
 
@@ -434,10 +434,105 @@ A/C/D 통합 계획을 팀장이 조건부 일괄 승인(조건 7개)했고, 조
 - 다음: Rocky FILE-01 확대. 11/26 읽기 전용 사전 실측 R0~R3(콜드 백업 → 재기동 → 실측 → 종료)은 팀장 조건부 승인을 받았다. 배포·1회 진단(R4~R7)은 R2 실측값을 반영한 통합 계획으로 별도 승인받는다.
 - 증거(`*-261125.png`, 해시·지문 가림): `evidence/central-mgmt/`(S1~S6, 결과 묶음), `evidence/ubuntu-a/`(S1), `evidence/gns3-host/`(반입·회수·토폴로지 캔버스)
 
+## 15. Rocky FILE-01 사전 실측과 실제 중앙 E2E (2026-11-26, rocky-b-g)
+
+### 15-1. R0~R3 읽기 전용 사전 실측 (09:30~10:57, 팀장 11/25 조건부 일괄 승인)
+
+- R0 호스트 사전 점검 PASS(실행 VM 0, vm-baseline 11/25 대비 차이 0), rocky-b-g 콜드 백업 PASS(30파일, 원본 변화 0·사본 불일치 0, 구조 확인이며 복원 검증은 아님)
+- R1 기동: OPNsense e4=VMnet14·e1=VMnet11, central VMnet15, rocky-b-g VMnet16(연결 전 조건 확인 후 조건부 승인으로 연결)
+- R2 실측: RPM 기준선(rpmdb stat, `dnf.rpm.log` stat, 패키지 1191개, 목록 해시)을 **Rocky 패키지 사전 기준선으로 채택**(팀장 11:01). R3 종료·사후 비교 차이 0
+
+### 15-2. R4~R7 1차 실행 — R6 s4 STOP (12:05 rev4 조건부 승인)
+
+| 단계 | 결과 |
+| --- | --- |
+| H0·H1·반입·s2·s3 | PASS(고정본 해시 일치, manifest 198·모듈 9개, 중앙 Python 3.12.3 MOCK 3건) |
+| **s4** | d_source·c_files·vm_state true, **apt(RPM) false → STOP**. `dnf.rpm.log` 크기가 R2 대비 58 B 늘어남 = 10:53:24 `logging initialized` 1줄(패키지 DB·수·목록 해시는 같음) |
+| s5·s6 | **실행 안 함**. 안전 중단 정책 작동 확인. 원인 확인(읽기 전용 2건) → 결과 회수 → 종료·사후 비교 차이 0 |
+
+- `dnf-makecache.timer`가 원인이라는 가설은 journal로 확인하지 못해 **미확정**으로 둔다.
+
+### 15-3. run2 실제 E2E 1회 성공 (16:03 rev5 조건부 승인)
+
+- rev5: s4 RPM 판정에 "dnf 시작 줄(`logging initialized`)만 늘어난 경우" 경계를 넣음(`dnflog_init_lines 2`, `dnflog_other_lines 0`, 패키지 DB·수·목록 해시 R2와 같음)
+- G0 첫 시도는 입력 오타(`prinf`, rc 127)로 STOP → 팀장 승인 후 1회 재실행 rc 0
+- **s4 4개 true → s4w → s5 REAL 1회**(exit 0, stderr 0, 저장·로드 success, **판정 24개 True / False 0**) → **s6 재조회 = CLI 보고서**(rocky-b, Rocky 9.8, schema 1.2, 판정 6개 True)
+- FILE-01 진단 판정 `needs_review`는 시스템 실행 성공과 구분한다. s5·s6 장면은 녹화(원본 저장소 밖 보존)
+- 사후: Ubuntu ReportStore 24개 해시 동일, 첫 실행 폴더 날짜 그대로, 종료 후 실행 VM 0·vm-baseline 차이 0
+- 증거(`*-261126.png`, 해시 가림): `evidence/central-mgmt/`(r4~r6, run2 s2~s6·결과 묶음·사후 대조), `evidence/rocky-b/`(R2·P0). 콜드 백업 화면 2장(11/26 R0, 11/27 rocky-b-g)은 해시가 많아 저장소에 넣지 않았다
+
+## 16. 3-C-2 내부·외부망 연결과 rocky-int DB·FTP 1단계 (2026-11-27)
+
+### 16-1. 3-C-2 실행 (팀장 조건부 승인) — **PASS (실환경)**
+
+| 단계 | 결과 |
+| --- | --- |
+| X0·X1 | 사전 기록(vm-baseline 11/26 대비 차이 0, GNS3 프로젝트 백업), SW-INT·SW-EXT·VPCS-INT·VPCS-EXT와 링크 4개 추가(기존 링크 5개 무변경) |
+| X2 | OPNsense e0~e4 = VMnet10~14, central VMnet15, ubuntu-a VMnet16 — 예상과 같음. 승인된 NIC만 연결 |
+| X3 | OPT2(`10.30.0.1/24`)·OPT3(`10.10.0.1/24`) 규칙 6개(I2a·I2b·I4a·I4b·I4c·E3) 생성·적용, 설정 XML 전후 백업(저장소 밖) |
+| X4 | 회귀 기준 PASS(T2 허용, T4 차단 + 로그) |
+| X5~X7 | 1차는 VPCS-INT 게이트웨이 ARP 실패로 판정하지 않음 → OPNsense 제한 재기동, GNS3 전체 재시작(팀장 승인) → 할당·central 데이터·기존 정책이 아침과 같음을 확인한 뒤 재개 |
+| **T5** | VPCS-INT(`10.30.0.50`): 게이트웨이 응답, MGMT·DMZ·FW는 timeout + **I4a·I4b·I4c 규칙별 차단 로그** |
+| **T6** | VPCS-EXT(`10.10.0.50`): DMZ·MGMT·FW 모두 timeout + **E3 EXT block all** 로그 |
+| X8 | 회귀 PASS: central→ubuntu-a 진단 SSH 유지, ubuntu-a→central 22 차단 |
+
+- 진행 중 STOP 4건(호스트 절전, GUI 조작 2건, VMnet 할당) → 모두 복구했다. 호스트 절전은 "안 함"으로 바꿨다.
+- 남은 한계: VPCS 기반 차단 시험(Kali 아님), 서비스 허용 규칙(L4·L5·I1·E1·E2) 미적용, 별칭 `P_FW_MGMT` 값 442(승인표는 443, 기록만), D2b ICMP 전체 유형(기록만), GNS3 화면의 opnsense 정지 표시 불일치(실제 실행 중, 기능 무관)
+- P3: `rocky-int`를 GNS3 템플릿으로 등록하고 `rocky-int-1` e0 ↔ SW-INT 연결 → VMnet17, central `ssh rocky-int` 확인(`10.30.0.10/24`, 기본 경로 `10.30.0.1`)
+
+### 16-2. DB·FTP 1단계 (팀장 14:55 조건부 승인) — STOP 1·STOP 2
+
+- 사전: rocky-int 콜드 백업 PASS(15개, 참조 8). 변경 전 조회에서 mariadb·vsftpd 미설치, 수신은 22·631만, SELinux Enforcing
+- **STOP 1:** 15:00:38 rocky-int 정상 종료와 같은 때 ubuntu-a가 soft halt 실패 → 강제 종료(GNS3 로그에 stop 요청 없음). 팀장 재개 지시, 원인 미확정
+- 내부 DVD ISO 저장소(GPG 키 확인)에서 MariaDB 13개 신규 설치만 하는지 `--assumeno`로 확인, C 대조(16:39)
+- **STOP 2:** MariaDB 설치 1차(16:37:26)가 semodule 단계에서 정지(T)했고, 2차(16:53)는 1차 잠금을 기다림(S). 13개 중 8개만 설치됨. 팀장 지시로 **읽기 전용 확인만** 하고 그대로 둠. 1차 시작이 C 최종 OK(16:52)보다 앞선 절차 위반도 그대로 기록
+- 19:51 호스트 전원을 끄기 위해 rocky-int를 VMware 일시 중단(suspend)으로 보존
+- 증거(`*-261127.png`, 해시 가림): `evidence/gns3-host/`(3-C-2 토폴로지·VPCS·P3), `evidence/opnsense-g/`(인터페이스·규칙·차단 로그), `evidence/central-mgmt/`, `evidence/ubuntu-a/`, `evidence/rocky-int/`(STOP 2 상태)
+
+## 17. 11/29(일) 위임 작업: STOP 2 복구, DB·FTP·DNS, S2, 중앙 진단 (2026-11-29)
+
+팀장 공지로 그날 승인을 담당자 간 교차 확인에 위임(인프라는 C)했다. 실환경 변경은 모두 담당자 확인 뒤에 했다.
+
+### 17-1. STOP 2 복구 — **완료**
+
+| 순서 | 결과 |
+| --- | --- |
+| 상태 보존 사본 | 일시 중단 상태 그대로 콜드 사본(상태 파일 대조 OK) |
+| 재개·대조 | 금요일과 같은 상태(1차 T·2차 S). 2차만 Ctrl+C, `jobs -l`에서 1차는 `Stopped` job. 1차의 tee·tail은 이미 끝나 있어 `fg`하지 않고 STOP |
+| **STOP 3** | 16:11 rocky-int가 정상 종료 절차로 계획 외 재부팅. 요청 주체 미확인(직전 부팅 저널 없음). 재부팅 전 증거 tar 회수, 재부팅 뒤 기록(P1b): 멈췄던 1차가 종료 중 신호를 받아 13개 rpm이 등록되고 dnf 이력 Return-Code Failure |
+| 안 2 (C 동의) | 정상 종료 → **11/27 콜드 백업으로 복원**(복원 스크립트 v2, 자가 시험) → 새 부팅 VMnet17 → `--assumeno` 확인 → **파이프 없이 1회 설치 rc 0** → dnf 이력 Success·13개·SELinux Enforcing·mysql 모듈·AVC 0 |
+
+- 교훈: 설치 명령을 `| tee | tail` 파이프로 실행하면 파이프 한쪽이 끝날 때 설치가 신호를 받는다. 이후 설치는 파이프 없이, 출력 보존은 `script(1)`로 했다.
+
+### 17-2. DB·FTP·DNS 1단계 (루프백 범위) — **PASS**
+
+| 서비스 | 대상 | 결과 |
+| --- | --- | --- |
+| MariaDB 10.5.29 | rocky-int | `bind-address=127.0.0.1`, **127.0.0.1:3306만** 수신, 자동 기동, 버전 조회 |
+| vsftpd 3.0.5 | rocky-int | listen=YES, IPv6 끔, `listen_address=127.0.0.1`, 익명 NO, **127.0.0.1:21만**, AVC 0 |
+| BIND 9.16.23 | rocky-b-g | **127.0.0.1·::1의 53·953만**, UDP·TCP 질의 NOERROR, 기본 zone 적재 |
+| 재부팅 후 | rocky-int | mariadb·vsftpd 자동 active, 수신 범위 그대로 |
+
+- 설정 중 실수(백업 이름 오타 뒤 원본 삭제, sed 중복 적용, vsftpd 항목 오타)는 RPM 원본 추출·조건부 수정으로 그 자리에서 고치고 전후를 기록했다.
+- DNS: 내부 ISO의 bind(el9_8.1)가 설치된 bind-libs(el9_8.13)와 맞지 않아 STOP → 공식 Rocky 9.8 vault의 같은 버전 bind RPM 1개를 사용자 승인 아래 받아 서명 확인 뒤 사용. 최신 버전은 기존 패키지 4개 업데이트가 필요해 쓰지 않았다.
+- 범위 밖(미실행): 다른 망에서 접근, FTP 인증·전송, DMZ 53 개방, zone 추가, OPNsense 규칙 변경
+- 콜드 백업: rocky-int(일시 중단 상태), ubuntu-a-g, rocky-b-g 각 1회 PASS
+
+### 17-3. A/B/D 준비와 중앙 진단
+
+- **B S2(ubuntu-a-g 수집기 설치) PASS:** 묶음 해시·`visudo -c`·`sudo -l` 확인, S2 v0.3 재확인. central A/B/D 저장 폴더(history·runs·reports, user1 700)
+- **C SVC/FW/LOG(rocky-int) 1회:** 해시 16개 OK, 세 모듈 exit 0·stderr 0. SVC `needs_review`, FW·LOG `error`(nftables는 `permission_denied` 명시, firewalld·journal 조회는 실패만 기록하고 원인 미확정). 보안 PASS나 비정상 종료가 아니다. C 증거 대조 완료
+- **SSH-01 before(ubuntu-a-g) 1회:** 읽기 전용, exit 0, **`vulnerable`**(root 실효값 `permitrootlogin without-password`, 기준 `no`). E 조치 전 기준값. 대상의 진단 묶음은 after 진단 때까지 보존
+- 보류: A/B/D S4(D 운영 진입점·검증 담당 미정), E SSH-01 배치(S4·새 백업 뒤), WEB→DB·WAF(웹 VM 미구축), IDS(미착수)
+- 운영 메모: GNS3 VMnet 범위가 10~17(8개)이라 rocky-int와 rocky-b-g는 동시에 켤 수 없다. ubuntu-a-g에는 VMware Tools가 없어 파일은 central을 거쳐 scp로만 보낸다.
+- `evidence/gns3-host/A01_GNS3_최종구성도_261129.png`: 20시 40분 상태(opnsense·central·ubuntu-a-g 실행, rocky-int·rocky-b-g 정상 종료)
+- 증거(`*-261129.png`, 해시·DNS COOKIE·PC 이름 가림): `evidence/rocky-int/`(A07 STOP 2 복구·DB, A08 FTP, A11 C 진단), `evidence/rocky-b/`(A09 DNS), `evidence/ubuntu-a/`(B00~B03·B10 S2, A10 SSH-01 사전, B12 SSH-01 before), `evidence/central-mgmt/`, `evidence/gns3-host/`
+
 ## 변경 이력
 
 | 버전 | 일자 | 내용 |
 | --- | --- | --- |
+| v1.0 | 2026-11-29 | 15장 Rocky FILE-01 사전 실측·R6 s4 STOP·run2 성공(11/26), 16장 3-C-2·P3·DB/FTP 1단계·STOP 1·2(11/27), 17장 11/29 위임 작업(STOP 2 복구·STOP 3, DB·FTP·DNS PASS, B S2, C SVC/FW/LOG, SSH-01 before, A01 토폴로지), 11/26·27·29 증거 추가(해시·MAC·E: 경로·PC 이름 가림) |
 | v1.0 | 2026-11-25 | 14장 Ubuntu FILE-01 첫 실제 중앙 E2E(S0~S6 결과, 판정 구분, 미검증, 보존·사후 확인, 토폴로지 캔버스, Rocky 다음 단계), 증거 추가. 11/16 SSH-01 증거 8장 추가(sudoers 해시 가림) |
 | v1.0 | 2026-11-24 | 13장 3-C-1 실행 기록(C4 결과, 실제 VMnet 할당, GNS3·호스트 동작, VMnet8 오연결 1·2차, 남은 변경·원복), 증거 추가 |
 | v1.0 | 2026-11-23 | 상단 상태 갱신, 11장 `rocky-int` 생성·기본 설정·사고 정정·콜드 백업, 12장 3-B 실행 기록(원본 보호, B1~B4, 원본 무변경, DNS 방향), 증거 17장 |
