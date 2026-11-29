@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="$CSP">
+  <title>SecureOps · D 진단 보고서</title>
+  <style>$STYLE</style>
+</head>
+<body>
+  <a class="skip" href="#main">본문으로 이동</a>
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="brand"><span class="brand-icon" aria-hidden="true">S</span><span>SecureOps<small>D REPORTSTORE</small></span></div>
+      <div><label class="sidebar-bottom" for="target-select">대상 서버</label><p><select id="target-select"></select></p></div>
+      <div class="sidebar-note"><strong>읽기 전용 스냅샷</strong><p>보고서 사본을 다시 읽으려면 HTML을 재생성하세요.</p></div>
+    </aside>
+    <div class="content">
+      <header class="topbar"><span class="crumb">SecureOps / D Core</span><span class="tag version">JSON v1.2</span></header>
+      <main id="main">
+        <header class="page-heading"><div><h1>진단 보고서</h1><p>선택한 대상의 이력과 검사 결과를 확인합니다.</p></div></header>
+        <div class="notice" id="source"></div>
+        <p id="fatal" class="error-box" role="alert" hidden>화면 데이터를 읽을 수 없습니다.</p>
+        <section id="history" class="panel" aria-label="진단 이력">
+          <div class="panel-heading"><div><h2>진단 이력</h2><p id="history-note" role="status"></p></div></div>
+          <div class="table-scroll"><table><thead><tr><th scope="col">scan_id</th><th scope="col">OS</th><th scope="col">진단 시각</th><th scope="col">상세</th></tr></thead><tbody id="history-rows"></tbody></table></div>
+        </section>
+        <div id="detail" hidden>
+          <div class="scan-meta" id="identity" aria-live="polite"></div>
+          <div class="status-grid" id="status-cards"></div>
+          <section class="panel" aria-label="개별 진단 결과">
+            <div class="panel-heading"><div><h2>검사 결과</h2><p id="detail-note"></p></div></div>
+            <div class="table-scroll"><table><thead><tr><th scope="col">check_id</th><th scope="col">상태</th><th scope="col">Severity</th><th scope="col">CVSS</th></tr></thead><tbody id="check-rows"></tbody></table></div>
+          </section>
+          <section class="panel" id="c-result-details" aria-label="C 모듈 상세 근거"></section>
+          <details class="provenance panel" id="original"><summary>원본 JSON v1.2</summary><p id="original-note"></p><div class="table-scroll"><pre id="original-json"></pre></div></details>
+        </div>
+        <section id="comparison" class="panel" aria-label="진단 비교">
+          <div class="panel-heading"><div><h2>진단 비교</h2><p>동일 대상의 이전·이후 보고서를 직접 선택합니다.</p></div></div>
+          <div class="cvss-grid">
+            <label for="before-select">이전<select id="before-select"></select></label>
+            <label for="after-select">이후<select id="after-select"></select></label>
+          </div>
+          <p class="cvss-explanation" id="comparison-note" role="status"></p>
+          <div id="comparison-table" class="table-scroll" hidden><table><thead><tr><th scope="col">check_id</th><th scope="col">이전</th><th scope="col">이후</th></tr></thead><tbody id="comparison-rows"></tbody></table></div>
+        </section>
+      </main>
+    </div>
+  </div>
+  <noscript><p class="error-box">보고서 선택과 비교에는 JavaScript가 필요합니다.</p></noscript>
+  <script type="application/json" id="snapshot-data">$DATA</script>
+  <script>$SCRIPT</script>
+</body>
+</html>
