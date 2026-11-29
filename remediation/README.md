@@ -303,3 +303,41 @@ ExecutionHistoryStore는 두 필드를 문자열로 검증한다. E 버전은 "1
 현재 기능 구현 기준은 7730f4f이며 E 이력 버전 1.0, 실제 diagnosis_schema_version, 승인 ID·시각 및 별도 이력 저장·조회를 포함한다. 위 각 절의 로컬 작업·원격 HEAD 설명은 해당 검증 당시 기록으로 구분한다. 이번 README 문서 정정 커밋과 누적 로컬 구현을 feature/remediation-cvss-v12에서 기존 PR #23으로 제출한다. 최종 원격 HEAD는 [PR #23](https://github.com/YJH-secure/SecureOps/pull/23)에서 확인한다.
 
 기존 194개 회귀와 신규 버전 테스트 10개, 총 204개 통과·실패/오류/건너뜀 0개는 앞서 실제 실행한 기록이다. 이번 문서 정정 단계에서 테스트를 다시 실행한 결과로 표시하지 않는다. 검증 범위는 MOCK·로컬 임시 파일·계약 검증이며 실제 SSH 서버 조치와 실환경 E2E는 미검증이다. 이번 커밋은 README만 변경하고 기능 코드·테스트·.bak를 수정하지 않는다. 신규 PR 생성이나 main 병합은 하지 않는다.
+
+## FILE-01 실제 읽기 진단 연결
+
+`File01Diagnostic`은 승인된 대상의 로컬 C 진단기를 호출한다. 승인 검증기는 대상·환경·machine ID·실행 UID·최초 파일 신원과 진단기·정책·binding 해시를 확인한다. C v02가 반환하는 `details.policy_version`과 `details.pilot_provenance.policy_version`은 모두 승인된 정책 버전과 일치해야 한다. 프로세스 종료 코드 2·3과 시간 초과는 수집 실패다. 종료 코드 0의 유효한 JSON `status`는 D 검증을 거쳐 보존한다.
+
+연동 기준은 `SecureOps_C_FILE01_ReadOnly_Pilot_Candidate_20261129_v02.zip`이다. ZIP SHA-256은 `3160a6210a6bbea010a8cf0ea20eef0bbcc8450e0463b0fe7926d5756351d691`, `source/pilot_file01.py` 원본 SHA-256은 `f1e3026fc6db7bbc4a676eb6e01e6cae9c6f01d6c883e8234b7943622462da41`이다. 읽기 승인 프로필의 `collector_sha256`에는 진단기 파일 해시를 지정한다. 동봉된 `policy.pending.json`과 `binding.pending.json`은 사전 승인용 템플릿이다.
+
+`wire_file01_pilot()`의 첫 반환값은 저장하지 않은 D JSON v1.2를 만드는 호출자다. D가 `before`를 저장하고, E는 저장된 `before`와 최초 파일 신원을 대조한 뒤 `prepare()`로 계획을 만든다. 별도의 조치 승인을 받은 `run()`에서 기존 `ReportStoreRecheck`가 `after`와 필요한 `post_rollback`을 저장·재조회하고, E 실행 이력은 별도 저장한다. 실제 파일럿은 성공 시 변경을 유지하며 MOCK Q09의 `post_restore`는 기존 MOCK 경로에서 적용한다.
+
+### 별도 Ubuntu 24.04 WSL 준비
+
+1. 설치 승인 후 출처와 SHA-256을 검증한 Ubuntu 24.04 WSL rootfs 및 비어 있는 새 설치 경로를 준비한다. 기존 배포판은 그대로 사용한다.
+
+   ```powershell
+   $Distro = 'SecureOps-File01-Ubuntu2404'
+   Get-FileHash -Algorithm SHA256 -LiteralPath $ApprovedRootfs
+   wsl --import $Distro $NewEmptyInstallDir $ApprovedRootfs --version 2
+   wsl --list --verbose
+   wsl -d $Distro --exec cat /etc/os-release
+   wsl -d $Distro --exec python3 --version
+   ```
+
+   `$ApprovedRootfs`에는 검증한 Ubuntu 24.04 WSL rootfs tar 파일, `$NewEmptyInstallDir`에는 새 빈 폴더의 절대 경로를 지정한다. 새 배포판이 WSL 2이며 `ID=ubuntu`, `VERSION_ID="24.04"`인지 확인한다. `getfacl`이 없을 때는 새 배포판에서만 `acl`을 설치한다.
+
+   ```powershell
+   wsl -d $Distro --exec test -x /usr/bin/getfacl
+   if ($LASTEXITCODE -ne 0) {
+       wsl -d $Distro -u root --exec apt-get update
+       if ($LASTEXITCODE -ne 0) { throw '격리 WSL 패키지 인덱스 갱신 실패' }
+       wsl -d $Distro -u root --exec apt-get install -y acl
+       if ($LASTEXITCODE -ne 0) { throw '격리 WSL acl 설치 실패' }
+   }
+   wsl -d $Distro --exec /usr/bin/getfacl --version
+   ```
+
+2. 해당 배포판의 Linux 파일시스템에 관리자가 검증한 C 진단기와 동봉 `fixed_c/`, 정책, binding을 배치한다. C가 고정 C 모듈의 해시를 자체 확인한다. 실행 사용자가 소스·입력과 상위 디렉터리를 수정할 수 없도록 유지하고, 전달된 소스와 해시만 배치한다. 정책·binding의 읽기 권한은 실행 계정에 필요한 범위로 제한한다.
+3. 검증 대상은 `/var/lib/secureops-file01-pilot/sample.txt` 한 개다. 전용 비특권 계정이 소유한 일반 파일이며 최초 mode는 `0646`, 목표는 `0644`, 확장 ACL은 허용하지 않는다. 이 로컬 연결은 진단 실행 UID와 파일 소유 UID가 일치하는 경우를 지원한다. 실제 파일에서 최초 신원을 수집한다. WSL의 자체 machine ID·UID/GID 및 `wsl-file01-`, `wsl-read-`, `wsl-action-` 식별자와 전용 ReportStore·예약·이력 경로를 사용한다.
+4. v02의 해시와 별도 승인 검증기를 연결한 뒤 C `before` 진단, D 저장·재조회, E 계획·조치 승인·백업·권한 변경, C `after` 재진단과 E 저장·재조회 순으로 확인한다. 정상 경로는 `0644` 유지와 E 이력 재조회를 확인한다. 실패 경로는 별도 실행에서 최초 `0646` 복구와 `post_rollback`을 확인하고, 복구 자체의 성공과 이후 진단 결과를 따로 기록한다. 테스트 승인과 파일 신원은 해당 WSL 배포판에만 사용한다. 프로젝트 VM에는 S4 STOP을 적용한다.
