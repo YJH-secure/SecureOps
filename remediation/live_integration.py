@@ -212,3 +212,32 @@ class ReportStoreRecheck:
                 attempt["load_status"] = "failed"
             attempt.update(failure_stage=stage, failure_reason=type(exc).__name__)
             raise
+
+
+def run_ssh01_pilot(*, store, target_adapter, collect, reservations, history,
+                    approval, binding, verify_approval, verify_binding, verify_preflight,
+                    post_rollback_recheck=False):
+    """Use an existing D before report and the reviewed A/B SSH-01 read path."""
+    from .engine import Remediator, build_plan
+    from .live_ssh01 import LiveSSH01Backend
+    from .ssh01_transport import SSH01TargetAdapter
+
+    if type(target_adapter) is not SSH01TargetAdapter:
+        raise TypeError("bound SSH-01 target adapter required")
+    if (approval.target_id, approval.scan_id, approval.plan_id) != (
+            target_adapter.transport.target_id, binding.before_scan_id, binding.plan_id):
+        raise PermissionError("approved SSH-01 target or D scan mismatch")
+    before = store.load(approval.target_id, approval.scan_id)
+    if before["schema_version"] != "1.2":
+        raise ValueError("SSH-01 pilot requires a D v1.2 report")
+    plan = build_plan(before, "SSH-01")
+    recheck = ReportStoreRecheck(store, CollectorReport(collect), reservations=reservations)
+    backend = LiveSSH01Backend(
+        snapshot_provider=target_adapter, operation_executor=target_adapter,
+        reservation_store=reservations, recheck_adapter=recheck,
+        approval_binding_verifier=verify_binding, preflight_verifier=verify_preflight,
+        execution_history_store=history)
+    engine = Remediator(allowed_targets={target_adapter.transport.target_id},
+                        allowed_checks={"SSH-01"}, verify_approval=verify_approval)
+    return engine.run_live(before, plan, backend=backend, approval=approval,
+                           binding=binding, post_rollback_recheck=post_rollback_recheck)

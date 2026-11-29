@@ -9,7 +9,8 @@ import re
 import subprocess
 
 from .live_ssh01 import (APPROVED_SOURCE, DESTINATION, EXPECTED_CONTENT,
-                         ExecutionUncertain, SSHOperation, SSHOperationRequest, TargetSnapshot)
+                         BackupToken, ExecutionUncertain, SSHOperation, SSHOperationRequest,
+                         TargetSnapshot)
 
 
 def _unique_fields(pairs):
@@ -75,21 +76,91 @@ class RestrictedSSH01Transport:
             raise ValueError("unexpected SSH-01 mutation guard")
         if request.source_path != (APPROVED_SOURCE if install else None):
             raise PermissionError("SSH-01 source mismatch")
+        reply = self._exchange(request)
+        if reply is None:
+            return False
+        return self._snapshot_reply(reply) if install else True
+
+    def inspect(self):
+        request = SSHOperationRequest("inspect", self.target_id, self.os_name, "", "")
+        return self._snapshot_reply(self._exchange(request))
+
+    def backup(self, snapshot, binding, execution_id):
+        request = SSHOperationRequest(
+            "backup", self.target_id, self.os_name, execution_id, binding.approval_id,
+            plan_id=binding.plan_id, before_scan_id=binding.before_scan_id)
+        reply = self._exchange(request)
+        if (reply is None or reply.get("backup_ref") != execution_id
+                or self._snapshot_reply(reply) != snapshot):
+            raise PermissionError("SSH-01 backup receipt mismatch")
+        return BackupToken(execution_id, execution_id, binding.approval_id, self.target_id,
+                           binding.plan_id, snapshot.digest, execution_id)
+
+    def _snapshot_reply(self, reply):
         try:
-            result = self.runner(self.argv, input=json.dumps(asdict(request)).encode("utf-8"),
+            snapshot = TargetSnapshot(**reply["snapshot"])
+            if (snapshot.target_id, snapshot.os, snapshot.path) != (
+                    self.target_id, self.os_name, DESTINATION):
+                raise ValueError("snapshot scope mismatch")
+            return snapshot
+        except (ValueError, KeyError, TypeError):
+            raise ExecutionUncertain("SSH-01 snapshot receipt is invalid") from None
+
+    def _exchange(self, request):
+        data = asdict(request)
+        try:
+            result = self.runner(self.argv, input=json.dumps(data).encode("utf-8"),
                                  capture_output=True, timeout=self.timeout, check=False)
             if result.returncode or len(result.stdout) > 8192:
                 raise ValueError("invalid subsystem response")
             reply = json.loads(result.stdout, object_pairs_hook=_unique_fields)
             identity = (request.execution_id, request.approval_id, self.target_id, self.os_name,
-                        request.operation.value, request.plan_id)
+                        data["operation"], request.plan_id)
             if tuple(reply[key] for key in ("execution_id", "approval_id", "target_id", "os",
                                            "operation", "plan_id")) != identity:
                 raise ValueError("receipt identity mismatch")
             if reply["status"] == "rejected_without_effect":
-                return False
+                return None
             if reply["status"] != "completed":
                 raise ValueError("operation not confirmed")
-            return TargetSnapshot(**reply["snapshot"]) if install else True
+            return reply
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
             raise ExecutionUncertain("SSH-01 subsystem did not confirm the operation") from None
+
+
+class SSH01TargetAdapter:
+    """Bind the inspected target, backup receipt and fixed operation transport."""
+
+    conditional_remove_supported = True
+
+    def __init__(self, transport, *, verify_effective, verify_control_access):
+        if not callable(verify_effective) or not callable(verify_control_access):
+            raise TypeError("independent effective-setting and control-access probes required")
+        self.transport = transport
+        self.verify_effective = verify_effective
+        self.verify_control_access = verify_control_access
+
+    def current(self, target_id, os_name, path):
+        if (target_id, os_name, path) != (self.transport.target_id, self.transport.os_name, DESTINATION):
+            raise PermissionError("SSH-01 snapshot request scope mismatch")
+        return self.transport.inspect()
+
+    capture = current
+
+    def backup(self, snapshot, binding, execution_id):
+        if snapshot != self.current(binding.target_id, binding.os, binding.destination):
+            raise PermissionError("SSH-01 backup baseline changed")
+        return self.transport.backup(snapshot, binding, execution_id)
+
+    def verify_restored(self, snapshot):
+        return self.current(snapshot.target_id, snapshot.os, snapshot.path) == snapshot
+
+    def execute(self, request):
+        if (request.target_id, request.os, request.path) != (
+                self.transport.target_id, self.transport.os_name, DESTINATION):
+            raise PermissionError("SSH-01 operation scope mismatch")
+        if request.operation is SSHOperation.VERIFY_EFFECTIVE_SETTING:
+            return self.verify_effective(request.target_id, request.os) is True
+        if request.operation is SSHOperation.VERIFY_CONTROL_ACCESS:
+            return self.verify_control_access(request.target_id, request.os) is True
+        return self.transport.execute(request)
