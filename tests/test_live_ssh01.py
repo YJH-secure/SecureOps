@@ -76,6 +76,7 @@ class FakeOperationExecutor:
             self.provider.state = TargetSnapshot(
                 request.target_id, request.os, request.path, True, 9, 1, 0, 0, 0o600,
                 hashlib.sha256(EXPECTED_CONTENT.encode()).hexdigest())
+            return self.provider.state
         elif request.operation is SSHOperation.REMOVE_INSTALLED_DROPIN:
             self.provider.state = absent_snapshot()
         return True

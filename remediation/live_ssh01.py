@@ -8,6 +8,7 @@ operation is installation of the already approved SSH-01 drop-in.
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from enum import Enum
@@ -108,6 +109,9 @@ class SSHOperationRequest:
     source_path: str | None = None
     expected_sha256: str | None = None
     expected_snapshot: TargetSnapshot | None = None
+    plan_id: str | None = None
+    before_scan_id: str | None = None
+    backup_ref: str | None = None
 
 
 @dataclass(frozen=True)
@@ -116,6 +120,27 @@ class RecheckObservation:
     save_status: str
     load_status: str
     report_verified: bool
+
+
+class ExecutionUncertain(RuntimeError):
+    """An operation may have run without an authoritative receipt."""
+
+
+def save_live_history(store, result):
+    """Keep the action result and the independent history receipt separate."""
+    try:
+        result["history_status"] = "pending_readback"
+        persisted_record = json.loads(json.dumps(result, ensure_ascii=False, allow_nan=False))
+        store.save(persisted_record)
+        result["history_status"] = "saved"
+        if store.load(result["execution_id"]) != persisted_record:
+            raise ValueError("execution history readback mismatch")
+        result["history_status"] = "verified"
+    except Exception as exc:
+        result["history_failure_stage"] = (
+            "load" if result["history_status"] == "saved" else "save_unconfirmed")
+        result.update(history_status="failed", history_failure=type(exc).__name__)
+    return result
 
 
 class SnapshotProvider(Protocol):
@@ -209,6 +234,7 @@ class LiveSSH01Backend:
             raise ValueError("timezone-aware clock required")
         if type(post_rollback_recheck) is not bool:
             raise ValueError("post_rollback_recheck must be boolean")
+        report = deepcopy(report)
         validate_report(report)
         if plan.check_id != "SSH-01" or plan.skip_reason or not plan.actions:
             raise PermissionError("live backend supports only an eligible SSH-01 plan")
@@ -237,15 +263,18 @@ class LiveSSH01Backend:
                 "mode": "live", "stopped_stage": "approval", "failure_reason": rejection,
                 "reservation_status": "not_attempted", "history_status": "pending_readback",
             }
-            return self._save_history(denied)
+            return save_live_history(self.execution_history_store, denied)
 
         execution_id = str(uuid4())
+        verify_before = getattr(self.recheck_adapter, "verify_before", None)
+        if verify_before is not None:
+            verify_before(deepcopy(report))
         snapshot = self.snapshot_provider.capture(plan.target_id, plan.os, DESTINATION)
         if type(snapshot) is not TargetSnapshot:
             raise TypeError("trusted TargetSnapshot required")
         if (snapshot.target_id, snapshot.os, snapshot.path) != (plan.target_id, plan.os, DESTINATION):
             raise ValueError("captured target identity mismatch")
-        if self.preflight_verifier(report, plan, snapshot) is not True:
+        if self.preflight_verifier(deepcopy(report), plan, snapshot) is not True:
             raise PermissionError("SSH include/Match/service/recovery preflight failed")
         # Current PR #9 sudoers only permits removal of this installed drop-in;
         # it does not authorize restoring arbitrary pre-existing file contents.
@@ -295,6 +324,7 @@ class LiveSSH01Backend:
             "reservation_status": "reserved", "history_status": "not_attempted",
         }
         backup = None
+        installed_snapshot = None
         mutation_started = False
         stage = "backup"
         try:
@@ -314,13 +344,21 @@ class LiveSSH01Backend:
             # From this point the executor may have applied the fixed operation
             # even if it times out or returns an error.
             mutation_started = True
-            self._execute(SSHOperation.INSTALL_APPROVED_DROPIN, plan, execution_id, binding,
-                          source=APPROVED_SOURCE,
-                          expected_sha256=binding.approved_content_sha256)
-            installed_snapshot = self.snapshot_provider.current(plan.target_id, plan.os, DESTINATION)
-            if (type(installed_snapshot) is not TargetSnapshot or not installed_snapshot.exists
-                    or installed_snapshot.content_sha256 != binding.approved_content_sha256):
-                raise RuntimeError("installed SSH-01 file identity could not be verified")
+            receipt = self._execute(
+                SSHOperation.INSTALL_APPROVED_DROPIN, plan, execution_id, binding,
+                source=APPROVED_SOURCE, expected_sha256=binding.approved_content_sha256,
+                expected_snapshot=snapshot, backup_ref=backup.opaque_ref)
+            if receipt is False:
+                mutation_started = False
+                raise PermissionError("SSH-01 installation rejected without effect")
+            if (type(receipt) is not TargetSnapshot or not receipt.exists
+                    or (receipt.target_id, receipt.os, receipt.path, receipt.uid, receipt.gid, receipt.mode)
+                    != (plan.target_id, plan.os, DESTINATION, 0, 0, 0o600)
+                    or receipt.content_sha256 != binding.approved_content_sha256):
+                raise ExecutionUncertain("invalid SSH-01 installation receipt")
+            installed_snapshot = receipt
+            if self.snapshot_provider.current(plan.target_id, plan.os, DESTINATION) != installed_snapshot:
+                raise ExecutionUncertain("installed SSH-01 file changed")
             stage = "sshd_config_test"
             self._execute(SSHOperation.SSHD_CONFIG_TEST, plan, execution_id, binding)
             stage = "ssh_reload"
@@ -359,13 +397,13 @@ class LiveSSH01Backend:
             result.setdefault("failure_reason", type(exc).__name__)
             if stage == "backup":
                 result["backup"] = "failed"
-            if stage == "backup":
-                result["backup"] = "failed"
             if stage in {"install", "sshd_config_test", "ssh_reload", "effective_setting_check"}:
-                result["action_status"] = "failed"
-            if backup is not None and mutation_started and result["rollback"] != "verified":
+                result["action_status"] = "uncertain" if isinstance(exc, ExecutionUncertain) else "failed"
+            if isinstance(exc, ExecutionUncertain):
+                result["recovery_required"] = True
+            elif backup is not None and mutation_started and result["rollback"] != "verified":
                 self._restore(plan, snapshot, backup, binding, result, execution_id,
-                              locals().get("installed_snapshot"))
+                              installed_snapshot)
                 if post_rollback_recheck and result["rollback"] == "verified":
                     try:
                         post = self._recheck(report, plan, binding, execution_id, "post_rollback", result)
@@ -383,27 +421,18 @@ class LiveSSH01Backend:
             result["reservation_status"] = "finished"
         except Exception as exc:
             result.update(reservation_status="finish_failed", reservation_failure=type(exc).__name__)
-        return self._save_history(result)
-
-    def _save_history(self, result):
-        try:
-            result["history_status"] = "pending_readback"
-            persisted_record = json.loads(json.dumps(result, ensure_ascii=False, allow_nan=False))
-            self.execution_history_store.save(persisted_record)
-            loaded = self.execution_history_store.load(result["execution_id"])
-            if loaded != persisted_record:
-                raise ValueError("execution history readback mismatch")
-            result["history_status"] = "verified"
-        except Exception as exc:
-            result.update(history_status="failed", history_failure=type(exc).__name__)
-        return result
+        return save_live_history(self.execution_history_store, result)
 
     def _execute(self, operation, plan, execution_id, binding, *, source=None,
-                 expected_sha256=None, expected_snapshot=None):
+                 expected_sha256=None, expected_snapshot=None, backup_ref=None):
         request = SSHOperationRequest(operation, plan.target_id, plan.os, execution_id,
                                       binding.approval_id, DESTINATION, source,
-                                      expected_sha256, expected_snapshot)
-        if self.operation_executor.execute(request) is not True:
+                                      expected_sha256, expected_snapshot, plan.plan_id, plan.scan_id,
+                                      backup_ref)
+        response = self.operation_executor.execute(request)
+        if operation is SSHOperation.INSTALL_APPROVED_DROPIN:
+            return response
+        if response is not True:
             raise RuntimeError(f"operation failed: {operation.value}")
 
     def _restore(self, plan, snapshot, backup, binding, result, execution_id, installed_snapshot):
@@ -414,7 +443,7 @@ class LiveSSH01Backend:
                     raise PermissionError("installed file identity changed; refusing removal")
                 self._execute(SSHOperation.REMOVE_INSTALLED_DROPIN, plan, execution_id, binding,
                               expected_sha256=binding.approved_content_sha256,
-                              expected_snapshot=installed_snapshot)
+                              expected_snapshot=installed_snapshot, backup_ref=backup.opaque_ref)
             self._execute(SSHOperation.SSHD_CONFIG_TEST, plan, execution_id, binding)
             self._execute(SSHOperation.RELOAD_SSH, plan, execution_id, binding)
             if self.snapshot_provider.verify_restored(snapshot) is not True:
@@ -433,21 +462,18 @@ class LiveSSH01Backend:
                    "check_id": "SSH-01", "scan_id": None, "save_status": "not_attempted",
                    "load_status": "not_attempted", "report_verified": False,
                    "candidate_report": None, "failure_stage": None, "failure_reason": None}
+        prior_times = [before["scanned_at"]] + [
+            item["scanned_at"] for item in result["recheck_attempts"] if item.get("scanned_at")
+        ]
+        attempt["not_before"] = max(prior_times, key=timestamp)
         result["recheck_attempts"].append(attempt)
         try:
-            observation = self.recheck_adapter.recheck(before, phase, execution_id, binding, attempt)
+            observation = self.recheck_adapter.recheck(deepcopy(before), phase, execution_id, binding, attempt)
             if type(observation) is not RecheckObservation:
                 raise TypeError("RecheckObservation required")
             report = observation.report
             attempt.update(save_status=observation.save_status,
-                           load_status=observation.load_status,
-                           candidate_report=json.loads(json.dumps(report, ensure_ascii=False,
-                                                                 allow_nan=False)))
-            if isinstance(report, dict):
-                if isinstance(report.get("scan_id"), str):
-                    attempt["scan_id"] = report["scan_id"]
-                if isinstance(report.get("scanned_at"), str):
-                    attempt["scanned_at"] = report["scanned_at"]
+                           load_status=observation.load_status)
             validate_report(report)
             if (report["target_id"], report["os"], report["schema_version"]) != (
                 before["target_id"], before["os"], before["schema_version"]
@@ -463,11 +489,7 @@ class LiveSSH01Backend:
                 raise ValueError("recheck scan/check mismatch")
             attempt["scan_id"] = report["scan_id"]
             attempt["scanned_at"] = report["scanned_at"]
-            prior_times = [timestamp(before["scanned_at"])] + [
-                timestamp(item["scanned_at"]) for item in result["recheck_attempts"][:-1]
-                if item.get("scanned_at")
-            ]
-            if timestamp(report["scanned_at"]) < max(prior_times):
+            if timestamp(report["scanned_at"]) < timestamp(attempt["not_before"]):
                 raise ValueError("recheck timestamp precedes previous phase")
             if (observation.save_status, observation.load_status, observation.report_verified) != (
                 "success", "success", True
@@ -482,7 +504,9 @@ class LiveSSH01Backend:
                     result["after_scan_id"] = attempt["scan_id"]
                 elif phase == "post_rollback":
                     result["post_rollback_scan_id"] = attempt["scan_id"]
-            attempt.update(failure_stage="recheck", failure_reason=type(exc).__name__)
+            attempt["report_verified"] = False
+            attempt["failure_stage"] = attempt.get("failure_stage") or "recheck"
+            attempt["failure_reason"] = attempt.get("failure_reason") or type(exc).__name__
             raise
 
     @staticmethod
