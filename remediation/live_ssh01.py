@@ -29,6 +29,7 @@ EXPECTED_CONTENT = "PermitRootLogin no\n"
 class SSHOperation(str, Enum):
     """Closed set of operations; an adapter must map these to exact argv."""
 
+    INSPECT = "inspect"
     INSTALL_APPROVED_DROPIN = "install_approved_dropin"
     SSHD_CONFIG_TEST = "sshd_config_test"
     RELOAD_SSH = "reload_ssh"
@@ -112,6 +113,7 @@ class SSHOperationRequest:
     plan_id: str | None = None
     before_scan_id: str | None = None
     backup_ref: str | None = None
+    approval_file_sha256: str | None = None
 
 
 @dataclass(frozen=True)

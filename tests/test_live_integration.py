@@ -259,7 +259,8 @@ class LiveIntegrationTests(unittest.TestCase):
         request = SSHOperationRequest(SSHOperation.INSTALL_APPROVED_DROPIN, "target-test",
                                       "ubuntu-24.04", "execution", "approval", DESTINATION,
                                       APPROVED_SOURCE, hashlib.sha256(EXPECTED_CONTENT.encode()).hexdigest(),
-                                      test_live_ssh01.absent_snapshot(), "plan", "before-scan", "backup")
+                                      test_live_ssh01.absent_snapshot(), "plan", "before-scan", "backup",
+                                      "a" * 64)
         with self.assertRaises(PermissionError):
             client.execute(replace(request, target_id="other"))
         self.assertEqual(sent, [])

@@ -475,7 +475,9 @@ def run_ssh01_pilot(*, store, target_adapter, collect=None, reservations, histor
     """
     from .engine import Remediator, build_plan
     from .live_ssh01 import LiveSSH01Backend
+    from .ssh01_approval import VerifiedServerApprovalRecord
     from .ssh01_transport import SSH01TargetAdapter
+    from .ssh01_transport import RestrictedSSH01Transport
 
     if type(target_adapter) is not SSH01TargetAdapter:
         raise TypeError("bound SSH-01 target adapter required")
@@ -502,6 +504,11 @@ def run_ssh01_pilot(*, store, target_adapter, collect=None, reservations, histor
     if before["schema_version"] != "1.2":
         raise ValueError("SSH-01 pilot requires a D v1.2 report")
     plan = build_plan(before, "SSH-01")
+    if type(target_adapter.transport) is RestrictedSSH01Transport:
+        record = target_adapter.verified_approval_record
+        if (type(record) is not VerifiedServerApprovalRecord
+                or not record.matches(approval, binding, plan)):
+            raise PermissionError("trusted server approval artifact is not bound to this execution")
     producer = CollectorReport(collect) if diagnose is None else diagnose
     recheck = ReportStoreRecheck(store, producer, reservations=reservations,
                                 save_failure_evidence=save_failure_evidence,

@@ -110,7 +110,20 @@ class SSH01Server:
 
     def _approval(self, request):
         name = hashlib.sha256(request["approval_id"].encode()).hexdigest() + ".json"
-        approval = self._json(self.approvals / name)
+        raw, info = self._read(self.approvals / name, MAX_REQUEST)
+        if info.st_mode & 0o077:
+            raise Rejected("approval or journal file is not private")
+        file_sha256 = hashlib.sha256(raw).hexdigest()
+        if request.get("approval_file_sha256") != file_sha256:
+            raise Rejected("approval file SHA-256 mismatch")
+        approval = json.loads(raw, object_pairs_hook=_unique_fields)
+        if (not isinstance(approval, dict)
+                or set(approval) != {"approved", "independent_recovery_verified", "expires_at", "binding"}
+                or approval["approved"] is not True
+                or approval["independent_recovery_verified"] is not True
+                or not isinstance(approval["expires_at"], str)
+                or not isinstance(approval["binding"], dict)):
+            raise Rejected("approval record shape mismatch")
         binding = approval["binding"]
         expected = {key: request[key] for key in ("target_id", "os", "approval_id", "plan_id",
                                                    "before_scan_id")}
@@ -118,10 +131,11 @@ class SSH01Server:
                         approved_content_sha256=CONTENT_SHA)
         if (set(binding) != {f.name for f in fields(ApprovalBinding)}
                 or any(binding[key] != value for key, value in expected.items())
-                or approval["approved"] is not True
-                or approval["independent_recovery_verified"] is not True):
+                or not isinstance(binding.get("snapshot_digest"), str)
+                or not re.fullmatch(r"[0-9a-f]{64}", binding["snapshot_digest"])):
             raise Rejected("approval binding mismatch")
-        return timestamp(approval["expires_at"]), binding
+        expiry = timestamp(approval["expires_at"])
+        return expiry, binding, file_sha256, approval["expires_at"]
 
     def handle(self, request):
         import fcntl
@@ -140,7 +154,7 @@ class SSH01Server:
                 raise Rejected("untrusted journal lock")
             fcntl.flock(lock, fcntl.LOCK_EX)
             if operation == "inspect":
-                return {"snapshot": asdict(self._snapshot())}
+                return {"snapshot": asdict(self._snapshot()), "approval_file_sha256": None}
             execution = request["execution_id"]
             if str(UUID(execution)) != execution or not all(
                 isinstance(request[key], str) and 0 < len(request[key]) <= 128
@@ -148,9 +162,9 @@ class SSH01Server:
             ):
                 raise Rejected("invalid execution binding")
             path = self.journal / (execution + ".json")
-            expiry, binding = self._approval(request)
-            fresh = datetime.now(timezone.utc) < expiry
             if operation == "backup":
+                expiry, binding, approval_file_sha256, expiry_text = self._approval(request)
+                fresh = datetime.now(timezone.utc) < expiry
                 if not fresh:
                     raise Rejected("approval expired")
                 snapshot = self._snapshot()
@@ -160,7 +174,9 @@ class SSH01Server:
                     raise Rejected("approved source or absent baseline mismatch")
                 # Preserve the verified absent baseline. This pilot cannot back
                 # up and replace an existing config file under its allowlist.
-                record = {"binding": binding, "snapshot": asdict(snapshot), "state": "backed_up"}
+                record = {"binding": binding, "snapshot": asdict(snapshot), "state": "backed_up",
+                          "approval_file_sha256": approval_file_sha256,
+                          "approval_expires_at": expiry_text}
                 approval_name = hashlib.sha256(binding["approval_id"].encode()).hexdigest()
                 try:
                     self._write(self.journal / ("approval-" + approval_name + ".json"), record)
@@ -169,11 +185,31 @@ class SSH01Server:
                 except FileExistsError:
                     raise Rejected("approval or plan is already consumed") from None
                 self._write(path, record)
-                return {"backup_ref": execution, "snapshot": asdict(snapshot)}
+                return {"backup_ref": execution, "snapshot": asdict(snapshot),
+                        "approval_file_sha256": approval_file_sha256}
             record = self._json(path)
-            if record["binding"] != binding:
+            binding = record["binding"]
+            approval_file_sha256 = record["approval_file_sha256"]
+            if (request.get("approval_file_sha256") != approval_file_sha256
+                    or (binding["target_id"], binding["os"], binding["approval_id"],
+                        binding["plan_id"], binding["before_scan_id"]) !=
+                       (request["target_id"], request["os"], request["approval_id"],
+                        request["plan_id"], request["before_scan_id"])):
                 raise Rejected("execution binding mismatch")
-            return self._advance(operation, request, path, record, fresh)
+            recovering = (operation == "remove_installed_dropin"
+                          or record["state"] in {"removed", "restore_validated", "restored"})
+            if recovering:
+                # Keep the pinned approval digest for audit, but do not let a
+                # changed/expired approval artifact block an already required restore.
+                expiry = timestamp(record["approval_expires_at"])
+                fresh = datetime.now(timezone.utc) < expiry
+            else:
+                expiry, current_binding, current_sha, _expiry_text = self._approval(request)
+                if current_binding != binding or current_sha != approval_file_sha256:
+                    raise Rejected("approval changed during execution")
+                fresh = datetime.now(timezone.utc) < expiry
+            return dict(self._advance(operation, request, path, record, fresh),
+                        approval_file_sha256=approval_file_sha256)
 
     def _advance(self, operation, request, path, record, fresh):
         state = record["state"]

@@ -21,6 +21,7 @@ from remediation.live_integration import (CollectorReport, FileReservationStore,
                                           run_ssh01_pilot)
 from remediation.live_ssh01 import (APPROVED_SOURCE, DESTINATION, EXPECTED_CONTENT, ApprovalBinding,
                                    SSHOperation, SSHOperationRequest)
+from remediation.ssh01_approval import verify_server_approval_record
 from remediation.ssh01_server import CONTENT_SHA, SSH01Server, respond
 from remediation.ssh01_transport import RestrictedSSH01Transport, SSH01TargetAdapter
 from test_live_integration import cvss, file_item
@@ -88,6 +89,13 @@ class LinuxPilotTests(unittest.TestCase):
         ref = sha256(self.approval.approval_id.encode()).hexdigest() + ".json"
         self.approval_path = self.root / "approvals" / ref
         self.write_approval()
+        raw = self.approval_path.read_bytes()
+        self.verified_approval_record = verify_server_approval_record(
+            raw, sha256(raw).hexdigest(), self.approval, self.binding, self.plan)
+        self.target = SSH01TargetAdapter(
+            self.client, verify_effective=lambda *values: self.destination.exists(),
+            verify_control_access=lambda *values: True,
+            verified_approval_record=self.verified_approval_record)
 
     def write_approval(self, expiry=None):
         self.approval_path.write_text(json.dumps(dict(
@@ -118,7 +126,8 @@ class LinuxPilotTests(unittest.TestCase):
             SSHOperation.INSTALL_APPROVED_DROPIN, "local-pilot", "ubuntu-24.04", execution,
             self.approval.approval_id, source_path=APPROVED_SOURCE, expected_sha256=CONTENT_SHA,
             expected_snapshot=self.baseline, plan_id=self.plan.plan_id,
-            before_scan_id=self.plan.scan_id, backup_ref=backup.opaque_ref)
+            before_scan_id=self.plan.scan_id, backup_ref=backup.opaque_ref,
+            approval_file_sha256=self.verified_approval_record.file_sha256)
         installed = self.target.execute(request)
         self.assertEqual(installed.content_sha256, CONTENT_SHA)
         self.assertEqual(installed.mode, 0o600)
@@ -143,7 +152,8 @@ class LinuxPilotTests(unittest.TestCase):
             SSHOperation.INSTALL_APPROVED_DROPIN, "local-pilot", "ubuntu-24.04", execution,
             self.approval.approval_id, source_path=APPROVED_SOURCE, expected_sha256=CONTENT_SHA,
             expected_snapshot=self.baseline, plan_id=self.plan.plan_id,
-            before_scan_id=self.plan.scan_id, backup_ref=backup.opaque_ref)
+            before_scan_id=self.plan.scan_id, backup_ref=backup.opaque_ref,
+            approval_file_sha256=self.verified_approval_record.file_sha256)
         self.assertFalse(self.target.execute(replace(request, operation=SSHOperation.RELOAD_SSH,
                                                      source_path=None, expected_snapshot=None)))
         self.source.write_bytes(b"incompatible fixture")
