@@ -9,14 +9,15 @@ import hashlib
 import json
 import unittest
 from unittest.mock import Mock
-from uuid import uuid4
+from uuid import UUID, uuid4, uuid5
 
 from core.main import DiagnosisAggregator
 from core.storage import ReportStore
 from remediation import Approval, ExecutionHistoryStore, build_plan
 from remediation.live_file01 import FileSnapshot, LiveFILE01Backend, LinuxPilotFile
-from remediation.live_integration import (CollectorReport, FileReservationStore, ReportStoreRecheck,
-                                          dashboard_record, run_ssh01_pilot)
+from remediation.live_integration import (CollectorReport, FileReservationStore,
+                                          ManualRecheckGate, ReportStoreRecheck, dashboard_record,
+                                          run_ssh01_pilot)
 from remediation.live_ssh01 import (APPROVED_SOURCE, DESTINATION, EXPECTED_CONTENT,
                                    ExecutionUncertain, SSHOperation, SSHOperationRequest)
 from remediation.ssh01_transport import RestrictedSSH01Transport, SSH01TargetAdapter
@@ -192,6 +193,56 @@ class LiveIntegrationTests(unittest.TestCase):
         self.assertEqual(second["failure_stage"], "phase_reservation")
         self.assertEqual(len(self.store.history("fixture")), 2)
 
+    def test_phase_reservation_read_by_scan_id_is_immutable_and_bound(self):
+        execution = str(uuid4())
+        scan_id = str(uuid5(UUID(execution), "post_rollback"))
+        self.reservations.reserve(dict(
+            execution_id=execution, approval_id=self.approval.approval_id,
+            target_id=self.plan.target_id, os=self.plan.os, check_id="SSH-01",
+            plan_id=self.plan.plan_id, before_scan_id=self.plan.scan_id,
+            snapshot_digest="fixture-snapshot-digest",
+        ))
+        self.reservations.claim_phase(execution, "post_rollback", scan_id)
+
+        context = self.reservations.read_phase_by_scan_id(scan_id)
+        self.assertEqual((context["execution_id"], context["phase"], context["scan_id"]),
+                         (execution, "post_rollback", scan_id))
+        self.assertEqual(context["approval_id"], self.approval.approval_id)
+        with self.assertRaises(TypeError):
+            context["approval_id"] = "changed"
+        with self.assertRaises(TypeError):
+            context["phase"] = "after"
+
+    def test_phase_reservation_lookup_rejects_unreserved_scan_id(self):
+        with self.assertRaises(FileNotFoundError):
+            self.reservations.read_phase_by_scan_id(str(uuid4()))
+
+    def test_manual_phase_close_and_terminal_marker_take_precedence(self):
+        execution = str(uuid4())
+        after = str(uuid5(UUID(execution), "after"))
+        rollback = str(uuid5(UUID(execution), "post_rollback"))
+        context = dict(execution_id=execution, target_id="fixture", os="ubuntu-24.04",
+                       check_id="SSH-01", approval_id="approval", plan_id="plan",
+                       before_scan_id="before", snapshot_digest="a" * 64)
+        self.reservations.reserve(context)
+        self.reservations.claim_phase(execution, "after", after)
+        self.reservations.claim_phase(execution, "post_rollback", rollback)
+        state = self.reservations.read_execution_state
+        self.assertEqual(state(execution, "after", after), "execution_uncertain")
+        with self.assertRaises(ValueError):
+            state(execution, "after", rollback)
+        self.reservations.finish_phase(execution, "after", after, cancelled=True)
+        self.assertEqual(state(execution, "after", after), "cancelled")
+        self.assertEqual(state(execution, "post_rollback", rollback), "execution_uncertain")
+        self.reservations.finish_phase(execution, "post_rollback", rollback, cancelled=False)
+        self.assertEqual(state(execution, "post_rollback", rollback), "phase_closed")
+        with self.assertRaises(ValueError):
+            self.reservations.finish_phase(execution, "after", after, cancelled=False)
+        self.assertEqual(self.reservations.read_phase_by_scan_id(after)["state"], "execution_uncertain")
+        self.reservations._publish(execution + ".terminal.json", dict(context, state="terminal"))
+        self.assertEqual(self.reservations.read(execution)["state"], "execution_uncertain")
+        self.assertEqual(state(execution, "after", after), "terminal")
+
     def test_ssh_transport_fixed_subsystem_rejects_target_and_missing_receipt(self):
         paths = [self.root / name for name in ("ssh", "known_hosts", "identity")]
         for p in paths:
@@ -245,6 +296,7 @@ class LiveIntegrationTests(unittest.TestCase):
             ("store", "save", "ReportStore load/save"),
             ("reservations", "read", "phase reservation"),
             ("reservations", "claim_phase", "phase reservation"),
+            ("manual_gate", None, "manual recheck gate"),
         ):
             with self.subTest(dependency=dependency, method=method):
                 store = Mock(spec=ReportStore)
@@ -254,7 +306,9 @@ class LiveIntegrationTests(unittest.TestCase):
                 args = dict(store=store, target_adapter=target, collect=collect, reservations=reservations,
                             history=self.history, approval=Mock(), binding=Mock(),
                             verify_approval=approval_verifier, verify_binding=Mock(), verify_preflight=Mock())
-                if method is None:
+                if dependency == "manual_gate":
+                    args[dependency] = object()
+                elif method is None:
                     args[dependency] = None
                 else:
                     setattr(args[dependency], method, None)
@@ -321,6 +375,272 @@ class LiveIntegrationTests(unittest.TestCase):
         self.assertEqual(self.store.load(plan.target_id, result["after_scan_id"]),
                          result["after_report"])
         self.assertEqual(self.store.load(plan.target_id, plan.scan_id), before)
+
+    def run_direct_ssh(self, *, save_fails=False, evidence_fails=False,
+                       diagnose_fails=False, manual_gate=None, post_rollback_recheck=False):
+        fixture = test_live_ssh01.LiveSSH01Tests()
+        fixture.setUp()
+        self.addCleanup(fixture.tearDown)
+        row = dict(fixture.before["results"][0])
+        row.pop("severity")
+        row["cvss"] = cvss("vulnerable")
+        before = DiagnosisAggregator.from_results(
+            [row], [], target_id=fixture.plan.target_id, os=fixture.plan.os,
+            schema_version="1.2").get_report()
+        plan = build_plan(before, "SSH-01")
+        approval = replace(fixture.approval, scan_id=plan.scan_id, plan_id=plan.plan_id)
+        binding = replace(fixture.binding, before_scan_id=plan.scan_id, plan_id=plan.plan_id)
+        self.store.save(before)
+        transport = Mock(target_id=fixture.plan.target_id, os_name=fixture.plan.os)
+        transport.inspect.side_effect = lambda: fixture.provider.state
+        transport.backup.side_effect = fixture.provider.backup
+        transport.execute.side_effect = fixture.executor.execute
+        target = SSH01TargetAdapter(transport, verify_effective=lambda *_: True,
+                                   verify_control_access=lambda *_: True)
+
+        def diagnose(target_id, os_name, check_id, phase, scan_id):
+            if diagnose_fails and phase == "after":
+                raise RuntimeError("D callback unavailable")
+            status = "vulnerable" if phase == "post_rollback" else "pass"
+            row = dict(before["results"][0], status=status, cvss=cvss(status),
+                       evidence="unpublished diagnostic evidence")
+            return dict(before, target_id=target_id, os=os_name, scan_id=scan_id, results=[row])
+
+        callback = Mock(side_effect=diagnose)
+        evidence = Mock(side_effect=PermissionError("private sink denied") if evidence_fails else None)
+        store = Mock(wraps=self.store)
+        if save_fails:
+            def fail_save(report):
+                report["results"][0]["evidence"] = "store changed its input"
+                raise OSError("save response lost")
+            store.save.side_effect = fail_save
+        result = run_ssh01_pilot(
+            store=store, target_adapter=target, diagnose=callback, save_failure_evidence=evidence,
+            reservations=self.reservations, history=self.history, approval=approval,
+            binding=binding, verify_approval=lambda *_: True, verify_binding=lambda *_: True,
+            verify_preflight=lambda *_: True, manual_gate=manual_gate,
+            post_rollback_recheck=post_rollback_recheck)
+        scan_id = str(uuid5(UUID(result["execution_id"]), "after"))
+        if callback.called:
+            self.assertEqual(callback.call_args_list[0].args,
+                             (fixture.plan.target_id, fixture.plan.os, "SSH-01", "after", scan_id))
+        self.assertEqual(self.store.load(plan.target_id, plan.scan_id), before)
+        return result, evidence, store, scan_id, callback
+
+    def test_ssh_direct_callback_uses_reserved_scan_and_single_save(self):
+        result, evidence, store, scan_id, _ = self.run_direct_ssh()
+        self.assertEqual(result["outcome"], "success")
+        self.assertEqual(result["after_scan_id"], scan_id)
+        self.assertEqual(result["after_report"], self.store.load(result["target_id"], scan_id))
+        self.assertEqual(sum(call.args[1] == scan_id for call in store.load.call_args_list), 1)
+        evidence.assert_not_called()
+
+    def test_ssh_direct_save_failure_preserves_original_privately_and_rolls_back(self):
+        result, evidence, store, scan_id, _ = self.run_direct_ssh(save_fails=True)
+        attempt, = result["recheck_attempts"]
+        self.assertEqual((result["outcome"], result["rollback"]), ("failed", "verified"))
+        self.assertEqual(result["after_scan_id"], scan_id)
+        self.assertFalse(result["final_security_verified"])
+        self.assertEqual((attempt["save_status"], attempt["load_status"],
+                          attempt["private_evidence_status"]), ("unconfirmed", "not_attempted", "saved"))
+        evidence.assert_called_once()
+        record, = evidence.call_args.args
+        for key in ("execution_id", "target_id", "plan_id", "approval_id", "before_scan_id"):
+            self.assertEqual(record[key], result[key])
+        self.assertEqual((record["phase"], record["scan_id"], record["failure_reason"]),
+                         ("after", scan_id, "OSError"))
+        self.assertEqual(record["report"]["results"][0]["evidence"], "unpublished diagnostic evidence")
+        self.assertFalse(any(call.args[1] == scan_id for call in store.load.call_args_list))
+        self.assertNotIn("unpublished diagnostic evidence", json.dumps(self.history.load(result["execution_id"])))
+
+    def test_ssh_direct_evidence_failure_does_not_mask_save_failure(self):
+        result, evidence, _, _, _ = self.run_direct_ssh(save_fails=True, evidence_fails=True)
+        attempt, = result["recheck_attempts"]
+        evidence.assert_called_once()
+        self.assertEqual(result["outcome"], "failed")
+        self.assertEqual(result["rollback"], "verified")
+        self.assertEqual((attempt["failure_stage"], attempt["failure_reason"]), ("save", "OSError"))
+        self.assertEqual((attempt["private_evidence_status"], attempt["private_evidence_error"]),
+                         ("unconfirmed", "PermissionError"))
+
+    def test_manual_recheck_request_binds_e_execution_and_calls_d_signature_once(self):
+        fixture = test_live_ssh01.LiveSSH01Tests()
+        fixture.setUp()
+        self.addCleanup(fixture.tearDown)
+        clock = [0.0]
+        sent = []
+        probes = []
+        callback = Mock(return_value={"unsaved": True})
+
+        def ready(request):
+            probes.append(request)
+            return len(probes) == 2
+
+        gate = ManualRecheckGate(
+            sent.append, ready, timeout_seconds=1.0, poll_interval_seconds=0.25,
+            monotonic=lambda: clock[0], sleep=lambda delay: clock.__setitem__(0, clock[0] + delay))
+        execution_id = str(uuid4())
+        scan_id = str(uuid5(UUID(execution_id), "after"))
+        report = gate.request_and_diagnose(
+            execution_id=execution_id, before=fixture.before, phase="after",
+            binding=fixture.binding, scan_id=scan_id,
+            readiness={"signal": "after_ready", "action_status": "success",
+                       "configuration_verified": True}, diagnose=callback)
+
+        self.assertEqual(report, {"unsaved": True})
+        self.assertEqual(len(sent), 1)
+        request = sent[0]
+        self.assertEqual((request["execution_id"], request["phase"], request["scan_id"]),
+                         (execution_id, "after", scan_id))
+        self.assertEqual(request["reserved_scan_id"], scan_id)
+        self.assertEqual((request["target_id"], request["os"], request["check_id"]),
+                         (fixture.before["target_id"], fixture.before["os"], "SSH-01"))
+        self.assertEqual((request["plan_id"], request["approval_id"],
+                          request["before_scan_id"]),
+                         (fixture.binding.plan_id, fixture.binding.approval_id,
+                          fixture.before["scan_id"]))
+        self.assertIn("stdout_sha256", request["required_evidence"])
+        self.assertIn("original_diagnostic_id", request["required_evidence"])
+        self.assertEqual(request["readiness"]["signal"], "after_ready")
+        callback.assert_called_once_with(fixture.before["target_id"], fixture.before["os"],
+                                         "SSH-01", "after", scan_id)
+
+    def test_manual_post_rollback_has_separate_ready_signal_and_fresh_reserved_scan(self):
+        fixture = test_live_ssh01.LiveSSH01Tests()
+        fixture.setUp()
+        self.addCleanup(fixture.tearDown)
+        sent = []
+        callback = Mock(return_value={"unsaved": True})
+        gate = ManualRecheckGate(sent.append, lambda _request: True, timeout_seconds=1.0)
+        execution_id = str(uuid4())
+        scan_id = str(uuid5(UUID(execution_id), "post_rollback"))
+        gate.request_and_diagnose(
+            execution_id=execution_id, before=fixture.before, phase="post_rollback",
+            binding=fixture.binding, scan_id=scan_id,
+            readiness={"signal": "post_rollback_ready", "restore_status": "verified",
+                       "rollback": "verified", "fresh_observation_required": True},
+            diagnose=callback)
+
+        self.assertEqual(sent[0]["phase"], "post_rollback")
+        self.assertEqual(sent[0]["scan_id"], scan_id)
+        self.assertTrue(sent[0]["fresh_observation_required"])
+        callback.assert_called_once_with(fixture.before["target_id"], fixture.before["os"],
+                                         "SSH-01", "post_rollback", scan_id)
+
+    def test_manual_callback_not_called_without_verified_phase_readiness(self):
+        fixture = test_live_ssh01.LiveSSH01Tests()
+        fixture.setUp()
+        self.addCleanup(fixture.tearDown)
+        callback = Mock()
+        gate = ManualRecheckGate(Mock(), Mock(return_value=True), timeout_seconds=1.0)
+        execution_id = str(uuid4())
+        scan_id = str(uuid5(UUID(execution_id), "after"))
+        with self.assertRaisesRegex(PermissionError, "verified action and configuration"):
+            gate.request_and_diagnose(
+                execution_id=execution_id, before=fixture.before, phase="after",
+                binding=fixture.binding, scan_id=scan_id,
+                readiness={"signal": "after_ready", "action_status": "failed",
+                           "configuration_verified": False}, diagnose=callback)
+        callback.assert_not_called()
+
+    def test_post_rollback_gate_is_separate_and_uses_fresh_phase_reservation(self):
+        sent = []
+
+        def ready(request):
+            if request["phase"] == "post_rollback":
+                after = sent[0]
+                self.assertEqual(self.reservations.read_execution_state(
+                    after["execution_id"], "after", after["scan_id"]), "phase_closed")
+            return request["phase"] in {"after", "post_rollback"}
+
+        gate = ManualRecheckGate(sent.append, ready, timeout_seconds=1.0)
+        result, _, store, after_scan_id, callback = self.run_direct_ssh(
+            diagnose_fails=True, manual_gate=gate, post_rollback_recheck=True)
+
+        post_scan_id = str(uuid5(UUID(result["execution_id"]), "post_rollback"))
+        self.assertEqual((result["outcome"], result["rollback"], result["restore_status"]),
+                         ("failed", "verified", "verified"))
+        self.assertEqual(result["post_rollback_scan_id"], post_scan_id)
+        self.assertNotEqual(after_scan_id, post_scan_id)
+        self.assertEqual([request["readiness"]["signal"] for request in sent],
+                         ["after_ready", "post_rollback_ready"])
+        self.assertEqual([request["phase"] for request in sent], ["after", "post_rollback"])
+        self.assertTrue(sent[1]["fresh_observation_required"])
+        self.assertEqual(callback.call_count, 2)
+        self.assertEqual(callback.call_args_list[1].args,
+                         (sent[1]["target_id"], sent[1]["os"], "SSH-01",
+                          "post_rollback", post_scan_id))
+        self.assertEqual(result["post_rollback_report"], store.load(result["target_id"], post_scan_id))
+        self.assertEqual(self.reservations.read_execution_state(
+            result["execution_id"], "post_rollback", post_scan_id), "terminal")
+
+    def test_ssh_manual_recheck_uses_existing_single_save_and_verified_readback(self):
+        sent = []
+        gate = ManualRecheckGate(sent.append, lambda _request: True, timeout_seconds=1.0)
+        result, _, store, scan_id, callback = self.run_direct_ssh(manual_gate=gate)
+
+        self.assertEqual(result["outcome"], "success")
+        self.assertEqual(result["after_scan_id"], scan_id)
+        self.assertEqual(result["after_report"], self.store.load(result["target_id"], scan_id))
+        self.assertEqual(sum(call.args[1] == scan_id for call in store.load.call_args_list), 1)
+        store.save.assert_called_once()
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0]["execution_id"], result["execution_id"])
+        callback.assert_called_once_with(sent[0]["target_id"], sent[0]["os"],
+                                         "SSH-01", "after", scan_id)
+
+    def test_manual_recheck_timeout_fails_closed_without_d_callback_or_second_action(self):
+        clock = [0.0]
+        sent = []
+        gate = ManualRecheckGate(
+            sent.append, lambda _request: False, timeout_seconds=0.5,
+            poll_interval_seconds=0.25, monotonic=lambda: clock[0],
+            sleep=lambda delay: clock.__setitem__(0, clock[0] + delay))
+        result, _, store, scan_id, callback = self.run_direct_ssh(manual_gate=gate)
+
+        attempt, = result["recheck_attempts"]
+        self.assertEqual(result["outcome"], "failed")
+        self.assertEqual(result["rollback"], "verified")
+        self.assertFalse(result["final_security_verified"])
+        self.assertEqual(attempt["failure_stage"], "diagnose")
+        self.assertEqual(attempt["failure_reason"], "ManualRecheckTimeout")
+        self.assertEqual(attempt["reserved_scan_id"], scan_id)
+        self.assertEqual(len(sent), 1)
+        callback.assert_not_called()
+        self.assertFalse(any(call.args[1] == scan_id for call in store.load.call_args_list))
+
+    def test_manual_recheck_d_callback_exception_rolls_back_without_retry(self):
+        sent = []
+        gate = ManualRecheckGate(sent.append, lambda _request: True, timeout_seconds=1.0)
+        result, _, store, scan_id, callback = self.run_direct_ssh(
+            manual_gate=gate, diagnose_fails=True)
+
+        attempt, = result["recheck_attempts"]
+        self.assertEqual(result["outcome"], "failed")
+        self.assertEqual(result["rollback"], "verified")
+        self.assertFalse(result["final_security_verified"])
+        self.assertEqual((attempt["failure_stage"], attempt["failure_reason"]),
+                         ("diagnose", "RuntimeError"))
+        self.assertEqual(len(sent), 1)
+        callback.assert_called_once()
+        self.assertFalse(any(call.args[1] == scan_id for call in store.load.call_args_list))
+
+    def test_manual_recheck_rejects_invalid_timeout_and_readiness_type(self):
+        with self.assertRaisesRegex(ValueError, "finite positive"):
+            ManualRecheckGate(Mock(), Mock(), timeout_seconds=float("inf"))
+        gate = ManualRecheckGate(Mock(), lambda _request: 1, timeout_seconds=1.0,
+                                 monotonic=lambda: 0.0, sleep=Mock())
+        fixture = test_live_ssh01.LiveSSH01Tests()
+        fixture.setUp()
+        self.addCleanup(fixture.tearDown)
+        execution_id = str(uuid4())
+        with self.assertRaisesRegex(TypeError, "readiness must be boolean"):
+            gate.request_and_diagnose(
+                execution_id=execution_id, before=fixture.before, phase="after",
+                binding=fixture.binding, scan_id=str(uuid5(UUID(execution_id), "after")),
+                readiness={"signal": "after_ready", "action_status": "success",
+                           "configuration_verified": True},
+                diagnose=Mock())
 
     def test_real_filesystem_adapter_excludes_system_targets(self):
         with self.assertRaises(ValueError):

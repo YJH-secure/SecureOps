@@ -188,9 +188,9 @@ class LiveSSH01Backend:
       approval_binding_verifier(approval, binding, plan, snapshot) -> bool
       execution_history_store.save(record) and .load(execution_id)
 
-    The recheck adapter must populate the mutable attempt's scan_id and
-    candidate_report before attempting persistence, so partial failures retain
-    the report identity and original error evidence.
+    The recheck adapter records the scan_id before persistence. A deployment
+    may preserve a failed publication privately and record its status in the
+    attempt without putting the unpublished report in execution history.
 
     No implementation of those external interfaces is included here. In
     particular, this class does not establish SSH or execute a shell command.
@@ -462,6 +462,18 @@ class LiveSSH01Backend:
                    "check_id": "SSH-01", "scan_id": None, "save_status": "not_attempted",
                    "load_status": "not_attempted", "report_verified": False,
                    "candidate_report": None, "failure_stage": None, "failure_reason": None}
+        if phase == "after":
+            # This point is reached only after sshd syntax/effective-setting and
+            # control-access checks have succeeded in the fixed operation flow.
+            attempt["readiness"] = {
+                "signal": "after_ready", "action_status": result.get("action_status"),
+                "configuration_verified": result.get("action_status") == "success",
+            }
+        elif phase == "post_rollback":
+            attempt["readiness"] = {
+                "signal": "post_rollback_ready", "restore_status": result.get("restore_status"),
+                "rollback": result.get("rollback"), "fresh_observation_required": True,
+            }
         prior_times = [before["scanned_at"]] + [
             item["scanned_at"] for item in result["recheck_attempts"] if item.get("scanned_at")
         ]
