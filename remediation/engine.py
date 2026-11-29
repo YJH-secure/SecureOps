@@ -114,6 +114,20 @@ class Remediator:
         self.verify_approval = verify_approval
         self._used = set()
 
+    def run_live(self, report, plan, *, backend, approval, binding, now=None,
+                 post_rollback_recheck=False):
+        """Explicit opt-in entry point for the separately gated SSH-01 live adapter.
+
+        The ordinary ``run(..., dry_run=False)`` path remains MockBackend-only.
+        Live execution requires a backend with injected infrastructure adapters
+        and a separately verified approval-to-snapshot binding.
+        """
+        from .live_ssh01 import LiveSSH01Backend
+        if type(backend) is not LiveSSH01Backend:
+            raise PermissionError("run_live requires the exact LiveSSH01Backend")
+        return backend.run(self, report, plan, approval, binding, now=now,
+                           post_rollback_recheck=post_rollback_recheck)
+
     def run(self, report, plan, *, backend=None, approval=None, dry_run=True, now=None,
             recheck_report=None, recheck_adapter=None, post_rollback_recheck=False):
         """기존 조치 절차와 별도로 E 실행 ID·진단 연결·최종 보안 상태를 기록한다."""
