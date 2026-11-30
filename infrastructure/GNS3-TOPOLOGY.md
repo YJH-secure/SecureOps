@@ -528,10 +528,62 @@ A/C/D 통합 계획을 팀장이 조건부 일괄 승인(조건 7개)했고, 조
 - `evidence/gns3-host/A01_GNS3_최종구성도_261129.png`: 20시 40분 상태(opnsense·central·ubuntu-a-g 실행, rocky-int·rocky-b-g 정상 종료)
 - 증거(`*-261129.png`, 해시·DNS COOKIE·PC 이름 가림): `evidence/rocky-int/`(A07 STOP 2 복구·DB, A08 FTP, A11 C 진단), `evidence/rocky-b/`(A09 DNS), `evidence/ubuntu-a/`(B00~B03·B10 S2, A10 SSH-01 사전, B12 SSH-01 before), `evidence/central-mgmt/`, `evidence/gns3-host/`
 
+## 18. 11/30(월) 최종 통합: 백업·식별·B11, Central 배치, DNS central /32 (2026-11-30)
+
+팀장 회신으로 11/29 위임이 11/30 최종 통합까지 연장됐다(A/B/D S4 우선, 담당자 교차 검증). 콘솔 입력을 줄이려고 central·rocky에는 vmrun(user1, 비밀번호는 운영자 입력)으로 스크립트를 넣고, sudo가 필요한 단계만 콘솔에서 한 줄로 실행했다. 모든 전달은 호스트 SHA → 도착 후 SHA로 대조했다.
+
+### 18-1. ubuntu-a-g 새 콜드 백업·재식별·B11 — **완료**
+
+| 순서 | 결과 |
+| --- | --- |
+| 밤사이 상태 | 11/29 21:01 세 VM 모두 게스트 정상 종료(`PM Soft Off`), GNS3 종료 |
+| 콜드 백업 | 11/29 스크립트 무수정, 새 폴더. 36개 해시 일치, 원본 변경 0, 참조 20개 사본 안, 사본 읽기 전용(실제 복원 시험은 안 함) |
+| 기동 | GNS3 Start → VMnet16 확인 후 NIC 연결(감시 스크립트) |
+| 재식별 | central `ssh -o BatchMode=yes` → 호스트 키 질문 없음(known_hosts ED25519 지문 = 대상 지문), `Target-Ubuntu`, `10.20.0.10/24`, 대상이 본 출발지 `10.40.0.10`, 부팅 09:42 |
+| B11 (S3 직전 재대조) | lib 8개·래퍼·설정·sudoers 11개 기대값 일치, `visudo -c` 5개 성공, `sudo -l` 기존 5개 + `secureops-b-read ""`. 보완: S2 zip 다시 전달 후 `sha256sum -c` 8개 성공, 래퍼·설정 해시 개별 실행 |
+
+- 재부팅으로 `/tmp`가 비워져 B10의 `sha256sum -c` 대신 기대값을 스크립트에 넣어 대조하고, 뒤에 S2 zip을 다시 옮겨 원래 방식으로도 확인했다.
+
+### 18-2. Central A/B/D 배포 준비 (S4 실행 전) — **완료**
+
+| 항목 | 결과 |
+| --- | --- |
+| central 실측 | Ubuntu 24.04.5, CPython 3.12.3, glibc 2.39. **pip·ensurepip·11/20 D venv 없음** — central-mgmt-g는 11/20 D 준비 전에 복제된 VM이라서 |
+| 전용 venv | 새 경로 `secureops-abd-261130/.venv-cp3123`. `--without-pip` + 오프라인 pip wheel로 부트스트랩, 해시 고정 wheel 6개, `pip check` 정상, import 위치 모두 venv 안. 시스템 Python·apt 무변경 |
+| 소스 배치 | 새 하위 폴더 `release-20261130-b530f17a`, 내부 해시 29/29, venv `-I -B`로 모듈 20개 import·스키마 3개 로드, 진입점 실행 없음 |
+| Preflight 근거 | 저장 루트 3개 user1 0700·ACL 없음(`ls` `+` 없음·xattr 없음)·로컬 ext4, 백업 ID·manifest·실행 원문 SHA |
+
+- S4 실제 E2E는 승인 발급자 인증·TTL·철회와 신뢰 공급 경로 합의 전이라 **STOP 유지**.
+
+### 18-3. C DNS 사후 진단(A1)과 DNS central /32(A4) — **PASS**
+
+| 단계 | 결과 |
+| --- | --- |
+| A1 C 진단 | rocky-b-g, 고정 코드 16개 배치·검증 → SVC/FW/LOG 각 1회: SVC needs_review, FW·LOG error(nftables 권한 거부, firewalld·journal 조회 실패, 원인 미확정). 결과 원문 보존 |
+| 읽기 전용 조회 | named는 기본 설정(view 없음, `recursion yes`, 루프백만), firewalld `public`에 53 허용 없음 |
+| 콜드 백업 | rocky-b-g 정상 종료 후 36개 해시 일치 |
+| named 변경 | 해당 줄만 수정: `listen-on` +10.20.0.20, `allow-query` +10.40.0.10, `recursion no` + 재귀·캐시·전송 차단, zone `secureops.test`(ns1 A 10.20.0.20). 검사 3개 rc 0 → 재시작 |
+| 방화벽 | firewalld `public` rich rule 2개(10.40.0.10/32 → 53 tcp·udp) runtime → 시험 뒤 permanent(일치). OPNsense LAN `L4 central to DMZ dns (/32)`: H_CENTRAL → H_DNS:53 TCP/UDP, log |
+| central 시험 | A(UDP·TCP)·SOA NOERROR+aa, 없는 이름 NXDOMAIN+aa, 외부 재귀 REFUSED(ra 없음), AXFR 거부(named journal `denied`). **6/6 PASS**, localhost 4종 권한 응답, 관리 SSH 회귀 정상, AVC 없음 |
+
+- NIC 연결 전에 로컬 설정을 적용했고, 시험은 연결 뒤에 했다.
+- named의 `network unreachable … './DNSKEY'` 반복은 원인 미확정(WAN 없음 추정)으로 남기고 기능 판정과 분리했다.
+- 범위 밖·미검증: INT·EXT·다른 DMZ 클라이언트, 비허용 출발지 차단 실측.
+
+### 18-4. FTPS 착수 조건(A5) — 진행 중
+
+- rocky-int 읽기 전용 조회: vsftpd 3.0.5(OpenSSL 3.5.5) TLS 옵션 지원, 현재 127.0.0.1:21만, PAM `pam_shells` 필수, 시험 계정·경로 없음, SELinux ftpd boolean 모두 off, firewalld 21 없음.
+- rocky-int 서비스 설치 후 콜드 백업(17개 해시 일치) 완료. 계정·SSH 차단·SELinux·TLS 최종 설정은 C와 확정 전이라 **적용 보류**.
+
+### 18-5. 증거
+
+`evidence/<서버>/` 11/30 캡처 17장(해시·해시 접두어·메모리 주소 가림, OCR 후 전부 눈으로 확인): `ubuntu-a/A03_*`·`B11s3re*`, `rocky-b/A12_*`·`A13_*`, `opnsense-g/A13_*`, `rocky-int/A14_*`.
+
 ## 변경 이력
 
 | 버전 | 일자 | 내용 |
 | --- | --- | --- |
+| v1.0 | 2026-11-30 | 18장 11/30 최종 통합(ubuntu-a-g 백업·재식별·B11, central venv·소스 배치, A1 C DNS 진단, A4 DNS central /32 PASS, A5 사전 조회·rocky-int 백업), 11/30 증거 17장(해시 가림) |
 | v1.0 | 2026-11-29 | 15장 Rocky FILE-01 사전 실측·R6 s4 STOP·run2 성공(11/26), 16장 3-C-2·P3·DB/FTP 1단계·STOP 1·2(11/27), 17장 11/29 위임 작업(STOP 2 복구·STOP 3, DB·FTP·DNS PASS, B S2, C SVC/FW/LOG, SSH-01 before, A01 토폴로지), 11/26·27·29 증거 추가(해시·MAC·E: 경로·PC 이름 가림) |
 | v1.0 | 2026-11-25 | 14장 Ubuntu FILE-01 첫 실제 중앙 E2E(S0~S6 결과, 판정 구분, 미검증, 보존·사후 확인, 토폴로지 캔버스, Rocky 다음 단계), 증거 추가. 11/16 SSH-01 증거 8장 추가(sudoers 해시 가림) |
 | v1.0 | 2026-11-24 | 13장 3-C-1 실행 기록(C4 결과, 실제 VMnet 할당, GNS3·호스트 동작, VMnet8 오연결 1·2차, 남은 변경·원복), 증거 추가 |
