@@ -575,9 +575,20 @@ A/C/D 통합 계획을 팀장이 조건부 일괄 승인(조건 7개)했고, 조
 - rocky-int 읽기 전용 조회: vsftpd 3.0.5(OpenSSL 3.5.5) TLS 옵션 지원, 현재 127.0.0.1:21만, PAM `pam_shells` 필수, 시험 계정·경로 없음, SELinux ftpd boolean 모두 off, firewalld 21 없음.
 - rocky-int 서비스 설치 후 콜드 백업(17개 해시 일치) 완료. 계정·SSH 차단·SELinux·TLS 최종 설정은 C와 확정 전이라 **적용 보류**.
 
-### 18-5. 증거
+### 18-5. 오후 추가 (11:00~)
 
-`evidence/<서버>/` 11/30 캡처 17장(해시·해시 접두어·메모리 주소 가림, OCR 후 전부 눈으로 확인): `ubuntu-a/A03_*`·`B11s3re*`, `rocky-b/A12_*`·`A13_*`, `opnsense-g/A13_*`, `rocky-int/A14_*`.
+| 작업 | 결과 |
+| --- | --- |
+| Central 신뢰 경계 add-on | 별도 폴더 반입, D 검사기 4/4 PASS(초기화 거부·live 차단·외부 호출 0), release·venv 무변경 |
+| ColdBackup 시간 범위 패치 후보 | add-on 별도 사본에서 파일 1개 교체, 검사기 4/4 PASS. 새 시간 범위 분기 자체의 Linux 실행은 미검증 |
+| ubuntu-a-g 백업 격리 복원 시험 | GNS3 밖 새 폴더로 복원, manifest 36/36(복원 전후), 복원본만 NIC 미연결·GNS3 시리얼 파이프·CD-ROM 끔, 부팅 → 사용자 로그인 성공. 서비스·파일 내부 확인은 안 함. 1차 시도(시리얼 파이프 충돌, 운영 VM 영향 없음)는 별도 폴더로 보존 |
+| SSH-01 배치 전 기준값 | ubuntu-a-g sshd(Include 12행, 전역 `Subsystem sftp` 124행, Match 없음), 세 계정 `sshd -T`·`sudo -l`, sudoers.d, B 파일. E 최종 소스 Python 3.12.3 해시 19/19·컴파일 13·import 6(실행 없음) |
+| A5 추가 조회 | vsftpd man page로 `pasv_address` 지원·TLS 1.0/1.1·implicit 기본 off 확인, rocky-int sshd(Match·DenyUsers 없음) |
+| 결정8 대조 | `P_FW_MGMT` 442(승인 443), L3b·D2b ICMP 전체 유형(승인 echo-req) — 정정안 교차 검토 중, 미적용 |
+
+### 18-6. 증거
+
+`evidence/<서버>/` 11/30 캡처 29장(해시·해시 접두어·메모리 주소 가림, OCR 후 전부 눈으로 확인, OCR이 놓친 2곳은 직접 가림): `ubuntu-a/A03_*`·`B11s3re*`·`SSH01pre_*`·`RT_*`, `rocky-b/A12_*`·`A13_*`, `opnsense-g/A13_*`, `rocky-int/A14_*`.
 
 ## 변경 이력
 
