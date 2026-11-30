@@ -1,0 +1,39 @@
+{
+  "base_commit": "0cab3a247d2143fc5556e37f6651440e109eef70",
+  "C_frozen_commit": "2fac2a02edb1edf08cf4435138f4a1d543e33ba2",
+  "files": [
+    {
+      "path": "pilots/web_db_waf_loopback/index.php",
+      "handoff_sha256": "eeb6571ee402cb480c9225af41f167db177f4908c3ab4cc8f1a04fae3c0dc964",
+      "git_lf_sha256": "eeb6571ee402cb480c9225af41f167db177f4908c3ab4cc8f1a04fae3c0dc964"
+    },
+    {
+      "path": "pilots/web_db_waf_loopback/verify_web.py",
+      "handoff_sha256": "42e2ff39b627af34c50cf140d018c2f714e2c7e4d70d0b9b8ff21293fe699577",
+      "git_lf_sha256": "c80b70a6bc45e7ee9cfb3afd1b9feeb1896f98051e22a72e0ec9b51eec0f8709"
+    },
+    {
+      "path": "pilots/web_db_waf_loopback/test_verify_web.py",
+      "handoff_sha256": "ac95fd625ac3e592d183077b7f8ec2b08bde7392b75ff64885c65bc5a8c0605e",
+      "git_lf_sha256": "ac95fd625ac3e592d183077b7f8ec2b08bde7392b75ff64885c65bc5a8c0605e"
+    },
+    {
+      "path": "pilots/web_db_waf_loopback/waf-marker.REVIEW_ONLY.conf",
+      "handoff_sha256": "ef24ab8cfc115ae1b7c931721df2ea4f83733277c1573074af2273617bf24376",
+      "git_lf_sha256": "ef24ab8cfc115ae1b7c931721df2ea4f83733277c1573074af2273617bf24376"
+    },
+    {
+      "path": "pilots/web_db_waf_loopback/schema.REVIEW_ONLY.sql",
+      "handoff_sha256": "385a5beed6488e756d98d17b851338e13fad07ff3bf9117fed1f9b4ede87680d",
+      "git_lf_sha256": "385a5beed6488e756d98d17b851338e13fad07ff3bf9117fed1f9b4ede87680d"
+    },
+    {
+      "path": "pilots/web_db_waf_loopback/db-config.EXAMPLE.json",
+      "handoff_sha256": "921b0a72f38763636a54d300689459bf022f05b8ad5a548a01d494a9fc9f071e",
+      "git_lf_sha256": "921b0a72f38763636a54d300689459bf022f05b8ad5a548a01d494a9fc9f071e"
+    }
+  ],
+  "normalization": "CRLF to LF only for Git; handoff hashes retained separately",
+  "actual_result_zip_sha256": "ad64494b71a084ef8e9a65b13e692361f074300d3c85ed99ace5088a0130b323",
+  "private_results": "Not redistributed in this source proposal"
+}
